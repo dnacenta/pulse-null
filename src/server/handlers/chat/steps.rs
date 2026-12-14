@@ -412,17 +412,21 @@ async fn auto_compact(turn: &TurnScope<'_>, data: &mut SessionData) -> Compactio
     let active_plan = data.compaction.active_plan.clone();
     crate::context::compact_if_needed(
         &mut data.messages,
-        state.provider.as_ref(),
-        state.config.llm.context_budget,
-        state.config.llm.max_tokens,
-        &state.root_dir,
-        &state.config.pulse.name,
-        &turn.req.channel,
-        Some(&turn.session_key),
-        data.compaction.compaction_failures,
-        &recent_files,
-        active_plan.as_deref(),
-        &state.hidden_calls,
+        crate::context::CompactionParams {
+            provider: state.provider.as_ref(),
+            context_budget: state.config.llm.context_budget,
+            max_tokens: state.config.llm.max_tokens,
+            root_dir: &state.root_dir,
+            pulse_name: &state.config.pulse.name,
+            channel: &turn.req.channel,
+            session_key: Some(&turn.session_key),
+            compaction_failures: data.compaction.compaction_failures,
+            recently_accessed_files: &recent_files,
+            active_plan: active_plan.as_deref(),
+            hidden_calls: &state.hidden_calls,
+            policy: &state.config.compaction,
+            compaction_count: data.compaction.compaction_count,
+        },
     )
     .await
 }

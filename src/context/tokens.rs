@@ -9,6 +9,10 @@ pub(crate) const KEEP_RECENT: usize = 20;
 /// Minimum messages before compaction is even considered.
 pub(crate) const MIN_MESSAGES_FOR_COMPACTION: usize = 30;
 
+/// Messages a trim always leaves at the end of the conversation, however
+/// far over budget it still is.
+pub(crate) const MIN_KEPT_MESSAGES: usize = 2;
+
 /// Rough chars-per-token estimate for English text.
 pub(crate) const CHARS_PER_TOKEN: usize = 4;
 

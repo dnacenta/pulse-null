@@ -375,6 +375,7 @@ fn test_config() -> Config {
         session_health: crate::session_health::SessionHealthConfig::default(),
         platform: crate::config::PlatformConfig::default(),
         system_prompt_budget: crate::config::SystemPromptBudgetConfig::default(),
+        compaction: crate::config::CompactionConfig::default(),
         probe: crate::config::ProbeConfig::default(),
         receipts: crate::config::ReceiptsConfig::default(),
         peers: HashMap::new(),
