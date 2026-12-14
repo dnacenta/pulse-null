@@ -119,11 +119,7 @@ fn has_evidence(text: &str) -> bool {
         "this morning",
         "last night",
     ];
-    if events.iter().any(|e| lower.contains(e)) {
-        return true;
-    }
-
-    false
+    events.iter().any(|e| lower.contains(e))
 }
 
 /// Check for YYYY-MM-DD date patterns in text.
