@@ -10,6 +10,7 @@ use super::tokens::{
     DEFAULT_CONTEXT_BUDGET, KEEP_RECENT, MAX_REINJECTION_FILES, MAX_REINJECTION_TOKENS_PER_FILE,
     MIN_MESSAGES_FOR_COMPACTION,
 };
+use crate::hidden_calls::{HiddenCalls, HiddenKind};
 use crate::session_store::RecentFile;
 
 /// Result of a Tier 2 AutoCompact pass.
@@ -216,6 +217,8 @@ pub struct CompactionParams<'a> {
     pub recently_accessed_files: &'a [RecentFile],
     /// Active plan to re-inject after compaction (survives summarization).
     pub active_plan: Option<&'a str>,
+    /// Where the summary invoke is counted as a hidden call.
+    pub hidden_calls: &'a HiddenCalls,
 }
 
 /// Compact a conversation by summarizing older messages using a structured prompt.
@@ -240,6 +243,7 @@ pub async fn compact_if_needed(
     compaction_failures: u32,
     recently_accessed_files: &[RecentFile],
     active_plan: Option<&str>,
+    hidden_calls: &HiddenCalls,
 ) -> CompactionResult {
     compact_with_params(
         conversation,
@@ -254,6 +258,7 @@ pub async fn compact_if_needed(
             compaction_failures,
             recently_accessed_files,
             active_plan,
+            hidden_calls,
         },
     )
     .await
@@ -360,7 +365,9 @@ async fn compact_with_params(
         source: Some(MessageSource::System),
     }];
 
-    // Use the same provider to generate the structured summary
+    // Use the same provider to generate the structured summary. The invoke
+    // is a hidden call whether or not it succeeds.
+    params.hidden_calls.record(HiddenKind::Compaction, 1);
     let summary_text = match params
         .provider
         .invoke(
@@ -537,6 +544,70 @@ mod tests {
     }
 
     // === Phase 3: Structured AutoCompact (Tier 2) tests ===
+
+    /// A provider whose every invoke fails.
+    struct Unreachable;
+
+    impl LmProvider for Unreachable {
+        fn invoke(
+            &self,
+            _system_prompt: &str,
+            _messages: &[Message],
+            _max_tokens: u32,
+            _tools: Option<&[serde_json::Value]>,
+        ) -> pulse_system_types::llm::LlmResult<'_> {
+            Box::pin(async { Err("offline".into()) })
+        }
+
+        fn name(&self) -> &str {
+            "unreachable"
+        }
+    }
+
+    async fn compact_on(conversation: &mut Vec<Message>, ledger: &HiddenCalls) -> CompactionResult {
+        let root = tempfile::tempdir().unwrap();
+        compact_if_needed(
+            conversation,
+            &Unreachable,
+            1,
+            1024,
+            root.path(),
+            "TestPulse",
+            "chat",
+            None,
+            0,
+            &[],
+            None,
+            ledger,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_invoke_is_still_a_hidden_call() {
+        let ledger = HiddenCalls::default();
+        let mut conversation: Vec<Message> = (0..=MIN_MESSAGES_FOR_COMPACTION)
+            .map(|i| text_msg(Role::User, &format!("message {i}"), None))
+            .collect();
+
+        let result = compact_on(&mut conversation, &ledger).await;
+        assert!(result.compacted);
+        assert_eq!(result.compaction_failures, 1);
+        assert_eq!(ledger.take().compaction, 1);
+    }
+
+    #[tokio::test]
+    async fn no_summary_invoke_is_no_hidden_call() {
+        let ledger = HiddenCalls::default();
+        let mut conversation = vec![text_msg(Role::User, "short", None)];
+
+        let result = compact_on(&mut conversation, &ledger).await;
+        assert!(!result.compacted);
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+    }
 
     #[test]
     fn compaction_result_default_is_not_compacted() {

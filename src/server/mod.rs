@@ -84,6 +84,10 @@ pub struct AppState {
     pub turns: turns::TurnRunner,
     /// Receipt writer. Off, and touching no file, unless receipts are enabled.
     pub receipts: crate::oneself::receipt::Appender,
+    /// Model calls no `/chat` caller asked for, taken by each `/chat`
+    /// response and stream `done`. The pulse's CLI providers and its graph
+    /// extractor count on the same ledger.
+    pub hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
 }
 
 /// Concurrent `/api/events` connections before a 503.

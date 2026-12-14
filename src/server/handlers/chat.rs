@@ -14,6 +14,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_core::Stream;
 use tokio::sync::mpsc;
 
+use crate::hidden_calls::{HiddenCallCounts, HiddenCalls, HiddenKind};
 use crate::server::admission::{admit_turn, AdmitError, Admitted};
 use crate::server::auth::AuthIdentity;
 use crate::server::AppState;
@@ -55,6 +56,10 @@ pub struct ChatResponse {
     /// The turn ran on the configured fallback target. Not part of the wire.
     #[serde(skip)]
     pub fallback_used: bool,
+    /// Model calls no caller asked for since this pulse's previous `/chat`
+    /// response or stream `done`. Those two take them; a plugin turn
+    /// leaves them for the next, and is itself counted in `plugin_turns`.
+    pub hidden_calls: HiddenCallCounts,
 }
 
 fn default_channel() -> String {
@@ -132,7 +137,26 @@ pub async fn chat(
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, (StatusCode, String)> {
     let admitted = admit_turn(&state, who, req).map_err(AdmitError::into_http)?;
-    run_turn(state, admitted, None, None).await.map(Json)
+    let response = run_turn(Arc::clone(&state), admitted, None, None).await?;
+    Ok(Json(with_hidden_calls(&state.hidden_calls, response)))
+}
+
+/// `response` carrying every hidden call counted since the pulse's previous
+/// response, taken now so each is reported once.
+fn with_hidden_calls(ledger: &HiddenCalls, mut response: ChatResponse) -> ChatResponse {
+    response.hidden_calls = ledger.take();
+    response
+}
+
+/// A turn a plugin runs in-process answers the plugin, which has nowhere to
+/// show `hidden_calls`: its own model call is counted for the next `/chat`
+/// response or stream `done` instead. Every other identity's turn answers a
+/// caller that takes the counts itself.
+fn count_plugin_turn(ledger: &HiddenCalls, who: &AuthIdentity) {
+    match who {
+        AuthIdentity::Plugin { .. } => ledger.record(HiddenKind::PluginTurns, 1),
+        AuthIdentity::Owner | AuthIdentity::Peer(_) | AuthIdentity::Voice => {}
+    }
 }
 
 /// Channels whose session is the owner's by construction.
@@ -267,11 +291,13 @@ pub(crate) async fn run_turn(
     // Only the owner's turns reach the agent CLI with its full tool surface;
     // a guest or peer runs on the restricted one, whatever the isolation
     // state (PN-110 audit P1). Everything below — compaction, the provider
-    // call, the refusal fallback — runs inside this scope.
+    // call, the refusal fallback — runs inside this scope, and inside the
+    // turn's hidden-call scope: a CLI spawn there is the turn's own, and
+    // compaction and the fallback are counted where they are made.
     let surface = crate::tool_surface::ToolSurface::for_principal(admitted.key());
-    let result =
-        crate::tool_surface::scope(surface, run_resolved_turn(state, admitted, sink, control))
-            .await;
+    let turn =
+        crate::tool_surface::scope(surface, run_resolved_turn(state, admitted, sink, control));
+    let result = crate::hidden_calls::in_turn(turn).await;
     receipt.finish(turn_record(&result));
     result
 }
@@ -411,6 +437,7 @@ async fn run_resolved_turn(
         }
         progress
     });
+    count_plugin_turn(&state.hidden_calls, admitted.identity());
     let outcome = invoke_turn_with_refusal_fallback(
         &mut session.data,
         state.provider.as_ref(),
@@ -420,6 +447,7 @@ async fn run_resolved_turn(
         state.config.llm.max_tokens,
         &turn.correlation_id,
         progress.as_ref(),
+        &state.hidden_calls,
     )
     .await;
     record_provider_outcome(&state, resolved_key, &outcome).await;
@@ -612,6 +640,7 @@ fn done_to_sse(resp: ChatResponse) -> Event {
         tokens_out: resp.output_tokens,
         isolation: resp.isolation,
         truncated: resp.truncated,
+        hidden_calls: resp.hidden_calls,
     })
 }
 
@@ -629,9 +658,10 @@ fn error_to_sse(status: StatusCode, message: String) -> Event {
 /// when an assistant message ends and the server knows whether a tool call
 /// follows, `reset {reason: fallback|guard|budget|refusal|error}` when text already sent is void,
 /// then exactly one of
-/// `done {text, model, tokens_in, tokens_out, isolation, truncated}` or
-/// `error {status, message}`. Dropping the connection aborts the turn: the
-/// provider child is killed and the user message is rolled back.
+/// `done {text, model, tokens_in, tokens_out, isolation, truncated,
+/// hidden_calls}` or `error {status, message}`. Dropping the connection
+/// aborts the turn: the provider child is killed and the user message is
+/// rolled back.
 ///
 /// The voice stream pool is taken only for a voice identity: the voice
 /// plugin bound to that channel, or a client that presented
@@ -683,6 +713,7 @@ pub async fn chat_stream(
 
     let (tx, rx) = mpsc::channel::<TurnEvent>(STREAM_CHANNEL_CAPACITY);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let hidden_calls = Arc::clone(&state.hidden_calls);
     let control = Arc::new(tool_loop::ControlPlane::new());
     let control_for_turn = Arc::clone(&control);
     let task = tokio::spawn(async move {
@@ -743,7 +774,7 @@ pub async fn chat_stream(
             ));
         } else {
             match done_rx.await {
-                Ok(Ok(resp)) => yield Ok(done_to_sse(resp)),
+                Ok(Ok(resp)) => yield Ok(done_to_sse(with_hidden_calls(&hidden_calls, resp))),
                 Ok(Err((status, message))) => yield Ok(error_to_sse(status, message)),
                 Err(_) => yield Ok(error_to_sse(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -856,7 +887,8 @@ async fn record_provider_outcome<T>(
 /// fallback-build failure, or the fallback also failing) the user turn (the
 /// trunk tail this helper appended) is rolled back and the error is surfaced
 /// (AC7, AC8). This rolls back only the current turn's tail — any compaction the
-/// caller performed before invoking the helper is not reverted.
+/// caller performed before invoking the helper is not reverted. A fallback
+/// invoke is a hidden call, counted on `hidden_calls`.
 ///
 /// Precondition: the current user message is the last element of `data.messages`.
 #[allow(clippy::too_many_arguments)]
@@ -869,6 +901,7 @@ async fn invoke_turn_with_refusal_fallback<F>(
     max_tokens: u32,
     correlation_id: &str,
     sink: Option<&ProgressSink>,
+    hidden_calls: &HiddenCalls,
 ) -> Result<TurnResult, Box<dyn std::error::Error + Send + Sync>>
 where
     F: FnOnce()
@@ -976,6 +1009,7 @@ where
         }
         sink.try_send(TurnEvent::Status(TurnStatus::Thinking));
     }
+    hidden_calls.record(HiddenKind::Fallback, 1);
     let fallback_outcome = crate::task_context::scope(
         Some(correlation_id.to_string()),
         tool_loop::invoke_with_tool_loop(
@@ -1572,6 +1606,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap();
@@ -1582,6 +1617,75 @@ mod tests {
         assert_eq!(data.messages.len(), trunk_before - 1);
         // Quarantine holds the user turn + opus reply.
         assert_eq!(data.quarantine.len(), 2);
+    }
+
+    /// A fallback invoke is a hidden call. A turn the default model answers,
+    /// and a fallback that cannot be built, make none.
+    #[tokio::test]
+    async fn only_an_invoked_fallback_is_a_hidden_call() {
+        let tools = ToolRegistry::new();
+        let ledger = HiddenCalls::default();
+        let fallback = || {
+            Ok(Box::new(RecordingProvider {
+                reply: "opus answer".to_string(),
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }) as Box<dyn LmProvider>)
+        };
+
+        let mut data = session_with(&[], "spicy question");
+        invoke_turn_with_refusal_fallback(
+            &mut data,
+            &RefusingMock,
+            Some(fallback),
+            &tools,
+            "sys",
+            1024,
+            "corr",
+            None,
+            &ledger,
+        )
+        .await
+        .unwrap();
+        let counts = ledger.take();
+        assert_eq!((counts.fallback, counts.total), (1, 1));
+
+        let mut data = session_with(&[], "benign question");
+        let default = RecordingProvider {
+            reply: "fable answer".to_string(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        invoke_turn_with_refusal_fallback(
+            &mut data,
+            &default,
+            Some(fallback),
+            &tools,
+            "sys",
+            1024,
+            "corr",
+            None,
+            &ledger,
+        )
+        .await
+        .unwrap();
+
+        let mut data = session_with(&[], "spicy question");
+        let unbuildable = || -> Result<Box<dyn LmProvider>, ProviderError> {
+            Err(ProviderError::Unknown("nonesuch".to_string()))
+        };
+        invoke_turn_with_refusal_fallback(
+            &mut data,
+            &RefusingMock,
+            Some(unbuildable),
+            &tools,
+            "sys",
+            1024,
+            "corr",
+            None,
+            &ledger,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ledger.take(), HiddenCallCounts::default());
     }
 
     /// AC3: after a quarantined turn, the default model's next turn does NOT see
@@ -1605,6 +1709,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap();
@@ -1625,6 +1730,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap();
@@ -1658,6 +1764,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap();
@@ -1679,6 +1786,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap();
@@ -1709,6 +1817,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();
@@ -1742,6 +1851,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();
@@ -1837,6 +1947,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();
@@ -1880,6 +1991,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();
@@ -1920,6 +2032,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();
@@ -1950,6 +2063,7 @@ mod tests {
             1024,
             "corr",
             None,
+            &HiddenCalls::default(),
         )
         .await
         .unwrap_err();

@@ -462,11 +462,11 @@ impl Transcript {
         let mut blocks: Vec<Block> = Vec::with_capacity(n);
         let mut wrapped_total = 0usize;
         let mut total = 0usize;
-        for i in 0..n {
-            let is_streaming_entry = i + 1 == n && self.entries[i].state == EntryState::Streaming;
-            let (rows, wrapped) = self.entries[i].prepare(cols);
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            let is_streaming_entry = i + 1 == n && entry.state == EntryState::Streaming;
+            let (rows, wrapped) = entry.prepare(cols);
             wrapped_total += wrapped;
-            let e = &self.entries[i];
+            let e = &*entry;
             let empty_streaming = is_streaming_entry && e.text.is_empty();
             let block = Block {
                 start: total,

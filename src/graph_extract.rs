@@ -57,6 +57,7 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::hidden_calls::HiddenCalls;
 
 /// Archives waiting beyond the one in flight. More than this and the newest
 /// is left for a backfill rather than queued without bound.
@@ -344,6 +345,8 @@ struct Inner {
     today: Today,
     archive_timeout: Duration,
     queue: Mutex<Queue>,
+    /// Every extraction run, and what it spent, is a hidden call.
+    hidden_calls: Arc<HiddenCalls>,
 }
 
 /// Queues this pulse's freshly ingested archives for extraction and drains
@@ -357,8 +360,13 @@ impl GraphExtractor {
     /// The extractor for a pulse, or `None` when `[graph]` turns extraction
     /// off. Must be called inside the runtime the work should run on — the
     /// callers that enqueue sometimes run in a short-lived runtime of their
-    /// own, which would take a task spawned there down with it.
-    pub fn for_pulse(config: &Config, root_dir: &Path) -> Option<Self> {
+    /// own, which would take a task spawned there down with it. Its runs are
+    /// counted on the pulse's `hidden_calls`.
+    pub fn for_pulse(
+        config: &Config,
+        root_dir: &Path,
+        hidden_calls: &Arc<HiddenCalls>,
+    ) -> Option<Self> {
         let graph = &config.graph;
         if !(graph.enabled && graph.auto_ingest && graph.extract) {
             return None;
@@ -381,6 +389,7 @@ impl GraphExtractor {
             graph.extract_daily_token_budget,
             Arc::new(backend),
             tokio::runtime::Handle::current(),
+            Arc::clone(hidden_calls),
         );
         extractor.start_catch_up(&crate::session::conversations_dir(root_dir));
         Some(extractor)
@@ -391,6 +400,7 @@ impl GraphExtractor {
         daily_token_budget: u64,
         backend: Arc<dyn ExtractBackend>,
         runtime: tokio::runtime::Handle,
+        hidden_calls: Arc<HiddenCalls>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -404,6 +414,7 @@ impl GraphExtractor {
                 today: Arc::new(|| Utc::now().date_naive()),
                 archive_timeout: ARCHIVE_TIMEOUT,
                 queue: Mutex::new(Queue::default()),
+                hidden_calls,
             }),
         }
     }
@@ -584,22 +595,27 @@ impl Inner {
             }
         }
 
-        let result = tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number))
-            .await
-            .unwrap_or_else(|_| {
-                Err(ExtractArchiveError::Recall(
-                    recall_echo::error::RecallError::Other(format!(
-                        "timed out after {}s",
-                        self.archive_timeout.as_secs()
-                    )),
-                ))
-            });
+        let attempt =
+            tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number)).await;
+        let ran = may_have_called_a_model(&attempt);
+        // A timed-out run adds 0 tokens: the extractor reports no spend for a
+        // run it did not finish, its per-call estimates and its chunking are
+        // its own, and how far the run got is unknown.
+        let result = attempt.unwrap_or_else(|_| {
+            Err(ExtractArchiveError::Recall(
+                recall_echo::error::RecallError::Other(format!(
+                    "timed out after {}s",
+                    self.archive_timeout.as_secs()
+                )),
+            ))
+        });
 
         let spent = match &result {
             Ok(ExtractOutcome::Extracted(extraction)) => extraction.total_tokens(),
             Ok(ExtractOutcome::NothingPending) => 0,
             Err(err) => err.tokens_spent(),
         };
+        self.hidden_calls.record_extraction(ran, spent);
         let spent_today = if spent > 0 {
             self.budget.charge(&self.ledger, today, spent)
         } else {
@@ -643,6 +659,23 @@ impl Inner {
                 queue.pending.len()
             );
         }
+    }
+}
+
+/// Whether an extraction attempt may have called a model, failing toward
+/// yes. Only the outcomes known to stop before any call say no: nothing
+/// pending, and no usable provider. Every `Recall` error says yes, because
+/// the error does not say whether a model ran: marking the archive extracted
+/// can fail after the calls, and a missing archive or a graph not yet set up
+/// fails before any.
+fn may_have_called_a_model(attempt: &Result<ExtractResult, tokio::time::error::Elapsed>) -> bool {
+    match attempt {
+        Ok(Ok(ExtractOutcome::NothingPending))
+        | Ok(Err(ExtractArchiveError::ProviderUnavailable(_))) => false,
+        Ok(Ok(ExtractOutcome::Extracted(_)))
+        | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
+        | Ok(Err(ExtractArchiveError::Recall(_)))
+        | Err(_) => true,
     }
 }
 
@@ -801,8 +834,13 @@ mod tests {
         backend: Arc<Scripted>,
         today: Arc<Mutex<NaiveDate>>,
     ) -> GraphExtractor {
-        let mut extractor =
-            GraphExtractor::new(root, budget, backend, tokio::runtime::Handle::current());
+        let mut extractor = GraphExtractor::new(
+            root,
+            budget,
+            backend,
+            tokio::runtime::Handle::current(),
+            Arc::default(),
+        );
         let inner = Arc::get_mut(&mut extractor.inner).unwrap();
         inner.today = Arc::new(move || *today.lock().unwrap());
         extractor
@@ -893,6 +931,83 @@ mod tests {
         // 600, then 1200 (the overrun of one archive), then refused.
         assert_eq!(backend.calls(), 2);
         assert_eq!(spent(&extractor, day(25)), 1_200);
+    }
+
+    #[tokio::test]
+    async fn every_extraction_run_and_its_spend_is_a_hidden_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![extracted(600), failed()], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 610, Arc::clone(&backend), Arc::clone(&today));
+
+        for log in 1..=3 {
+            extractor.enqueue(log);
+            settle(&extractor).await;
+        }
+
+        // An extraction, a failed one that still spent, then refused by the
+        // budget: two runs, and a refusal is no call.
+        assert_eq!(backend.calls(), 2);
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!(counts.extraction_runs, 2);
+        assert_eq!(counts.extraction_tokens, 610);
+        assert_eq!(counts.total, 2);
+    }
+
+    /// Run archive 1 against `answer` and return the hidden calls it left.
+    async fn hidden_calls_after(answer: ExtractResult) -> crate::hidden_calls::HiddenCallCounts {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![answer], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 0, Arc::clone(&backend), today);
+        extractor.enqueue(1);
+        settle(&extractor).await;
+        assert_eq!(backend.calls(), 1);
+        extractor.inner.hidden_calls.take()
+    }
+
+    #[tokio::test]
+    async fn nothing_pending_is_no_hidden_call() {
+        let counts = hidden_calls_after(Ok(ExtractOutcome::NothingPending)).await;
+        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_missing_provider_is_no_hidden_call() {
+        let unavailable = ExtractArchiveError::ProviderUnavailable("cli not found".into());
+        let counts = hidden_calls_after(Err(unavailable)).await;
+        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_store_error_after_the_model_counts_a_run() {
+        let store =
+            recall_echo::error::RecallError::Other("marking archive 1 extracted failed".into());
+        let counts = hidden_calls_after(Err(ExtractArchiveError::Recall(store))).await;
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 0, "the error reports no spend");
+    }
+
+    #[tokio::test]
+    async fn an_error_not_known_to_be_pre_call_counts_a_run() {
+        let io = std::io::Error::other("archive vanished mid-run");
+        let counts = hidden_calls_after(Err(ExtractArchiveError::Recall(io.into()))).await;
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_extraction_is_a_hidden_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![extracted(1)], Duration::from_secs(60));
+        let today = Arc::new(Mutex::new(day(25)));
+        let mut extractor = extractor(tmp.path(), 0, Arc::clone(&backend), today);
+        Arc::get_mut(&mut extractor.inner).unwrap().archive_timeout = Duration::from_millis(50);
+
+        extractor.enqueue(1);
+        settle(&extractor).await;
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 0, "a timeout measured nothing");
     }
 
     #[tokio::test]

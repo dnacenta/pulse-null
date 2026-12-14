@@ -298,11 +298,7 @@ impl SessionData {
         }
 
         // Hallucination threshold (hardcoded at 3 for Phase 1)
-        if self.health.hallucination_count >= 3 {
-            return true;
-        }
-
-        false
+        self.health.hallucination_count >= 3
     }
 
     /// Build a structured handoff summary from the current session state.

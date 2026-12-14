@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::hidden_calls::HiddenCalls;
 use crate::plugins::manager::PluginManager;
 use crate::tools::ToolRegistry;
 use pulse_system_types::monitoring::{CognitiveMonitor, OutcomeTracker, PipelineMonitor};
@@ -142,6 +143,7 @@ pub fn narrowed_tools(
 }
 
 /// Initialize and start plugins, collecting their tools into the registry.
+/// The plugins' provider counts its hidden calls on `hidden_calls`.
 ///
 /// Returns the plugin manager and any plugin-contributed routes.
 pub async fn init_and_start_plugins(
@@ -149,10 +151,11 @@ pub async fn init_and_start_plugins(
     root_dir: &Path,
     tools: &mut ToolRegistry,
     turns: &super::turns::TurnRunner,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<(PluginManager, axum::Router), Box<dyn std::error::Error>> {
     let mut plugin_manager = PluginManager::new(config);
     if plugin_manager.count() > 0 {
-        start_plugins(&mut plugin_manager, config, root_dir, turns).await?;
+        start_plugins(&mut plugin_manager, config, root_dir, turns, hidden_calls).await?;
         register_plugin_tools(&plugin_manager, tools);
     }
     let plugin_routes = plugin_manager.collect_routes();
@@ -166,8 +169,9 @@ async fn start_plugins(
     config: &Config,
     root_dir: &Path,
     turns: &super::turns::TurnRunner,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let plugin_provider = crate::providers::create_provider_arc(config, root_dir)?;
+    let plugin_provider = crate::providers::create_provider_arc(config, root_dir, hidden_calls)?;
     plugin_manager
         .init_all(config, root_dir, plugin_provider, turns.clone())
         .await?;
@@ -433,6 +437,7 @@ mod tests {
             dir.path(),
             &mut tools,
             &super::super::turns::TurnRunner::new(),
+            &Arc::default(),
         )
         .await
         .unwrap();
@@ -451,6 +456,7 @@ mod tests {
             dir.path(),
             &mut tools,
             &super::super::turns::TurnRunner::new(),
+            &Arc::default(),
         )
         .await
         .unwrap();
@@ -469,6 +475,7 @@ mod tests {
             dir.path(),
             &mut tools,
             &super::super::turns::TurnRunner::new(),
+            &Arc::default(),
         )
         .await;
         assert!(outcome.is_err());

@@ -7,11 +7,17 @@ use crate::anthropic_provider::AnthropicProvider;
 use crate::cli_provider::{adapters, CliProvider};
 use crate::config::Config;
 use crate::errors::ProviderError;
+use crate::hidden_calls::HiddenCalls;
 use crate::ollama_provider::OllamaProvider;
 use crate::streaming::StreamingProvider;
 
-/// Build the subprocess provider for the pulse's configured adapter.
-fn cli_provider_for(config: &Config, pulse_root: &Path) -> Result<CliProvider, ProviderError> {
+/// Build the subprocess provider for the pulse's configured adapter. Its
+/// model calls outside a conversation turn are counted on `hidden_calls`.
+fn cli_provider_for(
+    config: &Config,
+    pulse_root: &Path,
+    hidden_calls: &Arc<HiddenCalls>,
+) -> Result<CliProvider, ProviderError> {
     let name = config
         .llm
         .cli_adapter()
@@ -24,7 +30,8 @@ fn cli_provider_for(config: &Config, pulse_root: &Path) -> Result<CliProvider, P
         config.llm.model.clone(),
         pulse_root.to_path_buf(),
     )
-    .with_reasoning_effort(config.llm.reasoning_effort.clone());
+    .with_reasoning_effort(config.llm.reasoning_effort.clone())
+    .with_hidden_calls(Arc::clone(hidden_calls));
     tracing::debug!(
         adapter = provider.adapter_name(),
         model = %config.llm.model,
@@ -39,14 +46,16 @@ fn cli_provider_for(config: &Config, pulse_root: &Path) -> Result<CliProvider, P
 /// runs every subprocess from inside it (PN-104); the HTTP backends ignore
 /// it. Callers pass the root they already hold rather than letting the
 /// factory re-derive one from the process cwd, which is wrong whenever one
-/// process serves several pulses.
+/// process serves several pulses. `hidden_calls` is that pulse's ledger.
 pub fn create_provider(
     config: &Config,
     pulse_root: &Path,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<Box<dyn LmProvider>, ProviderError> {
     // One construction site: every provider streams, and a streaming
     // provider is an `LmProvider` (trait upcasting).
-    let provider: Box<dyn StreamingProvider> = create_streaming_provider(config, pulse_root)?;
+    let provider: Box<dyn StreamingProvider> =
+        create_streaming_provider(config, pulse_root, hidden_calls)?;
     Ok(provider)
 }
 
@@ -100,6 +109,7 @@ pub fn provider_reports_tool_rounds(provider: &str) -> bool {
 pub fn create_streaming_provider(
     config: &Config,
     pulse_root: &Path,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<Box<dyn StreamingProvider>, ProviderError> {
     let name = config.llm.provider.as_str();
     let kind = ProviderKind::from_name(name).ok_or_else(|| ProviderError::Unknown(name.into()))?;
@@ -120,7 +130,11 @@ pub fn create_streaming_provider(
             config.llm.model.clone(),
             config.llm.base_url.clone(),
         ))),
-        ProviderKind::Cli => Ok(Box::new(cli_provider_for(config, pulse_root)?)),
+        ProviderKind::Cli => Ok(Box::new(cli_provider_for(
+            config,
+            pulse_root,
+            hidden_calls,
+        )?)),
     }
 }
 
@@ -128,8 +142,9 @@ pub fn create_streaming_provider(
 pub fn create_provider_arc(
     config: &Config,
     pulse_root: &Path,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<Arc<Box<dyn LmProvider>>, ProviderError> {
-    Ok(Arc::new(create_provider(config, pulse_root)?))
+    Ok(Arc::new(create_provider(config, pulse_root, hidden_calls)?))
 }
 
 /// Create a provider that talks to `model` instead of `[llm] model`.
@@ -143,8 +158,9 @@ pub fn create_provider_with_model(
     config: &Config,
     pulse_root: &Path,
     model: &str,
+    hidden_calls: &Arc<HiddenCalls>,
 ) -> Result<Box<dyn LmProvider>, ProviderError> {
-    create_provider(&with_model(config, model), pulse_root)
+    create_provider(&with_model(config, model), pulse_root, hidden_calls)
 }
 
 /// The same configuration, pointed at a different model.
@@ -205,15 +221,20 @@ mod tests {
     fn an_unknown_provider_is_an_error_not_a_silent_default() {
         let mut config = config();
         config.llm.provider = "nonesuch".into();
-        assert!(
-            create_provider_with_model(&config, &std::env::temp_dir(), "claude-opus-4-8").is_err()
-        );
+        let ledger = Arc::default();
+        assert!(create_provider_with_model(
+            &config,
+            &std::env::temp_dir(),
+            "claude-opus-4-8",
+            &ledger
+        )
+        .is_err());
     }
 
     #[test]
     fn the_cli_provider_is_built_for_the_given_root() {
         let root = tempfile::tempdir().unwrap();
-        let provider = create_provider(&config(), root.path()).unwrap();
+        let provider = create_provider(&config(), root.path(), &Arc::default()).unwrap();
         assert_eq!(provider.name(), "cli");
         // The anchoring itself is asserted in `cli_provider::tests`
         // (`entity_command_sets_cwd_env_and_scrubs`); here we only need the
@@ -240,7 +261,7 @@ mod tests {
             let mut config = config();
             config.llm.provider = name.into();
             config.llm.adapter = adapter.map(Into::into);
-            let provider = create_provider(&config, root.path())
+            let provider = create_provider(&config, root.path(), &Arc::default())
                 .unwrap_or_else(|e| panic!("provider '{name}'/{adapter:?} should build: {e}"));
             assert_eq!(
                 provider_reports_tool_rounds(name),

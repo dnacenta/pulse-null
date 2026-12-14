@@ -14,6 +14,7 @@ use pulse_system_types::llm::{LmProvider, Message, MessageContent, MessageSource
 use super::{ChatRequest, ChatResponse, TurnGuard, TurnResult, MAX_FALLBACKS_PER_SESSION};
 use crate::context::CompactionResult;
 use crate::errors::ProviderError;
+use crate::hidden_calls::HiddenCallCounts;
 use crate::intake_audit::AuditStage;
 use crate::interaction::InteractionRecord;
 use crate::server::{injection, isolation, AppState};
@@ -129,6 +130,7 @@ pub(super) fn isolation_command_reply(
             isolation: isolated,
             truncated: false,
             fallback_used: false,
+            hidden_calls: HiddenCallCounts::default(),
         }),
         isolation::Intercept::None => None,
     }
@@ -420,6 +422,7 @@ async fn auto_compact(turn: &TurnScope<'_>, data: &mut SessionData) -> Compactio
         data.compaction.compaction_failures,
         &recent_files,
         active_plan.as_deref(),
+        &state.hidden_calls,
     )
     .await
 }
@@ -549,7 +552,12 @@ pub(super) fn fallback_builder<'a>(
     let state: &'a AppState = turn.state;
     let model = state.config.llm.fallback_target()?.to_string();
     super::gated_fallback(turn.key, turn.isolated, under_cap, move || {
-        crate::providers::create_provider_with_model(&state.config, &state.root_dir, &model)
+        crate::providers::create_provider_with_model(
+            &state.config,
+            &state.root_dir,
+            &model,
+            &state.hidden_calls,
+        )
     })
 }
 
@@ -1037,6 +1045,7 @@ fn turn_response(
         isolation: reveal,
         truncated: result.was_truncated,
         fallback_used,
+        hidden_calls: HiddenCallCounts::default(),
     }
 }
 

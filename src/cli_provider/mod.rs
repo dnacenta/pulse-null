@@ -15,7 +15,7 @@ pub mod sandbox;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pulse_system_types::llm::{
@@ -25,6 +25,7 @@ use pulse_system_types::llm::{
 use tracing::warn;
 
 use crate::errors::{CliError, QuotaError, RefusalError};
+use crate::hidden_calls::{HiddenCalls, HiddenKind};
 use crate::session::strip_system_prefixes;
 use crate::streaming::{StreamEvent, StreamResult, StreamingProvider};
 use crate::tool_surface::ToolSurface;
@@ -91,6 +92,9 @@ pub struct CliProvider {
     /// Extra environment and an optional sandbox for every child. Empty for
     /// the live pulse; a probe sets both.
     overrides: SpawnOverrides,
+    /// Where a model call made outside a conversation turn is counted as a
+    /// hidden call. `None` (a probe) counts nothing.
+    hidden_calls: Option<Arc<HiddenCalls>>,
 }
 
 /// What a probe changes about how a CLI child is spawned: environment that
@@ -147,6 +151,7 @@ impl CliProvider {
             reasoning_effort: None,
             pulse_root,
             overrides: SpawnOverrides::default(),
+            hidden_calls: None,
         }
     }
 
@@ -163,6 +168,22 @@ impl CliProvider {
     pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    /// Count every model call made outside a conversation turn on `ledger`.
+    #[must_use]
+    pub fn with_hidden_calls(mut self, ledger: Arc<HiddenCalls>) -> Self {
+        self.hidden_calls = Some(ledger);
+        self
+    }
+
+    /// The ledger a model call built now counts its spawn on: none inside a
+    /// conversation turn, whose own call it is. Read when the invocation is
+    /// built, on the caller's task, as the tool surface is.
+    fn background_ledger(&self) -> Option<&HiddenCalls> {
+        self.hidden_calls
+            .as_deref()
+            .filter(|_| !crate::hidden_calls::inside_turn())
     }
 
     /// The tool surface this invocation gets: the turn's own
@@ -306,6 +327,19 @@ impl PulseCommand {
                 crate::process_state::during_fork(|| cmd.spawn())
             }
         }
+    }
+
+    /// Spawn the child of a model call. A `background` call is counted on
+    /// that ledger once its child exists.
+    async fn spawn_model_call(
+        self,
+        background: Option<&HiddenCalls>,
+    ) -> std::io::Result<tokio::process::Child> {
+        let child = self.spawn().await?;
+        if let Some(ledger) = background {
+            ledger.record(HiddenKind::BackgroundCli, 1);
+        }
+        Ok(child)
     }
 }
 
@@ -691,6 +725,7 @@ impl LmProvider for CliProvider {
             reasoning_effort: self.reasoning_effort.clone(),
             surface: self.surface(),
             overrides: &self.overrides,
+            background: self.background_ledger(),
             system_prompt: system_prompt.to_string(),
             messages: messages.to_vec(),
         };
@@ -719,6 +754,8 @@ struct CliCall<'a> {
     /// Where prompts are staged and how the child is spawned (a probe's
     /// scratch environment and sandbox; empty for the live pulse).
     overrides: &'a SpawnOverrides,
+    /// Where the spawn is counted when the call is not a turn's own.
+    background: Option<&'a HiddenCalls>,
     system_prompt: String,
     messages: Vec<Message>,
 }
@@ -769,7 +806,15 @@ impl CliCall<'_> {
             reasoning_effort: self.reasoning_effort.as_deref(),
         });
         let cmd = pulse_command(&self.bin, &self.pulse_root, self.adapter, self.overrides)?;
-        run_to_completion(cmd, self.adapter.name(), &self.bin, &args, staged).await
+        run_to_completion(
+            cmd,
+            self.adapter.name(),
+            &self.bin,
+            &args,
+            staged,
+            self.background,
+        )
+        .await
     }
 
     /// The reply, in the adapter's buffered output mode.
@@ -800,6 +845,7 @@ impl StreamingProvider for CliProvider {
         let pulse_root = self.pulse_root.clone();
         let reasoning_effort = self.reasoning_effort.clone();
         let surface = self.surface();
+        let background = self.background_ledger();
         let adapter: &dyn CliAdapter = self.adapter.as_ref();
         let overrides = &self.overrides;
 
@@ -845,7 +891,7 @@ impl StreamingProvider for CliProvider {
             // The caller hanging up must not leave a model running.
             command.cmd.kill_on_drop(true);
 
-            let mut child = match command.spawn().await {
+            let mut child = match command.spawn_model_call(background).await {
                 Ok(child) => child,
                 Err(e) => {
                     yield StreamEvent::Error(format!("failed to spawn {name} ({bin}): {e}"));
@@ -1037,13 +1083,15 @@ impl StreamingProvider for CliProvider {
 
 /// Spawn `cmd` with `args`, feed it the staged stdin text, and wait for it
 /// to exit within [`subprocess_timeout`]. The child is killed if this future
-/// is dropped (the timeout firing, or the caller walking away).
+/// is dropped (the timeout firing, or the caller walking away). A
+/// `background` call is counted on that ledger once the child exists.
 async fn run_to_completion(
     mut command: PulseCommand,
     name: &str,
     bin: &str,
     args: &[std::ffi::OsString],
     staged: &Staged,
+    background: Option<&HiddenCalls>,
 ) -> Result<std::process::Output, BoxError> {
     command
         .cmd
@@ -1058,7 +1106,7 @@ async fn run_to_completion(
     command.cmd.kill_on_drop(true);
 
     let sandboxed = command.sandbox.is_some();
-    let mut child = command.spawn().await.map_err(|e| {
+    let mut child = command.spawn_model_call(background).await.map_err(|e| {
         Box::new(std::io::Error::new(
             e.kind(),
             format!("failed to spawn {name} ({bin}): {e}"),
@@ -1182,7 +1230,8 @@ impl CliProvider {
             reasoning_effort: self.reasoning_effort.as_deref(),
         });
         let cmd = pulse_command(&self.bin, &self.pulse_root, adapter, &self.overrides)?;
-        let output = run_to_completion(cmd, name, &self.bin, &args, &staged).await?;
+        let background = self.background_ledger();
+        let output = run_to_completion(cmd, name, &self.bin, &args, &staged, background).await?;
 
         let raw = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {

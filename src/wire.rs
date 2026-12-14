@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::hidden_calls::HiddenCallCounts;
+
 /// Where a streamed turn stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +74,10 @@ pub enum ChatStreamEvent {
         /// The hallucination guard cut the reply short.
         #[serde(default)]
         truncated: bool,
+        /// Model calls no caller asked for since the pulse's previous
+        /// response.
+        #[serde(default)]
+        hidden_calls: HiddenCallCounts,
     },
     Error {
         status: u16,
@@ -113,9 +119,11 @@ impl ChatStreamEvent {
                 tokens_out,
                 isolation,
                 truncated,
+                hidden_calls,
             } => (
                 "done",
                 vec![
+                    ("hidden_calls", hidden_calls_json(hidden_calls)),
                     ("isolation", serde_json::Value::Bool(*isolation)),
                     ("model", serde_json::Value::String(model.clone())),
                     ("text", serde_json::Value::String(text.clone())),
@@ -181,6 +189,36 @@ fn json_opt_u32(n: Option<u32>) -> serde_json::Value {
         Some(n) => json_u64(u64::from(n)),
         None => serde_json::Value::Null,
     }
+}
+
+/// `hidden_calls` with its keys in alphabetical order, like every other
+/// object on the stream.
+fn hidden_calls_json(counts: &HiddenCallCounts) -> serde_json::Value {
+    // Every field named: a new one breaks the build instead of being left
+    // off the wire.
+    let HiddenCallCounts {
+        compaction,
+        fallback,
+        extraction_runs,
+        extraction_tokens,
+        background_cli,
+        plugin_turns,
+        total,
+    } = *counts;
+    let fields = [
+        ("background_cli", background_cli),
+        ("compaction", compaction),
+        ("extraction_runs", extraction_runs),
+        ("extraction_tokens", extraction_tokens),
+        ("fallback", fallback),
+        ("plugin_turns", plugin_turns),
+        ("total", total),
+    ];
+    let mut map = serde_json::Map::new();
+    for (key, value) in fields {
+        map.insert(key.to_string(), json_u64(value));
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Cognitive health verdict, as `/api/dashboard` reports it.
@@ -536,6 +574,15 @@ mod tests {
                 tokens_out: None,
                 isolation: false,
                 truncated: true,
+                hidden_calls: HiddenCallCounts {
+                    compaction: 1,
+                    fallback: 2,
+                    extraction_runs: 3,
+                    extraction_tokens: 4_000,
+                    background_cli: 5,
+                    plugin_turns: 6,
+                    total: 17,
+                },
             },
             ChatStreamEvent::Error {
                 status: 500,
@@ -553,6 +600,59 @@ mod tests {
         );
         assert!(ChatStreamEvent::from_sse_parts("row", "{}").is_none());
         assert!(ChatStreamEvent::from_sse_parts("status", r#"{"status":"dreaming"}"#).is_none());
+    }
+
+    #[test]
+    fn done_carries_hidden_calls_with_sorted_keys() {
+        let done = ChatStreamEvent::Done {
+            text: "hi".into(),
+            model: "m".into(),
+            tokens_in: None,
+            tokens_out: None,
+            isolation: false,
+            truncated: false,
+            hidden_calls: HiddenCallCounts {
+                compaction: 1,
+                extraction_tokens: 900,
+                background_cli: 2,
+                plugin_turns: 1,
+                total: 4,
+                ..HiddenCallCounts::default()
+            },
+        };
+        let (name, data) = done.to_sse_parts();
+        assert_eq!(name, "done");
+        assert_eq!(
+            data,
+            r#"{"hidden_calls":{"background_cli":2,"compaction":1,"extraction_runs":0,"extraction_tokens":900,"fallback":0,"plugin_turns":1,"total":4},"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#
+        );
+    }
+
+    #[test]
+    fn a_done_without_hidden_calls_reads_as_zero() {
+        let data = r#"{"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#;
+        match ChatStreamEvent::from_sse_parts("done", data) {
+            Some(ChatStreamEvent::Done { hidden_calls, .. }) => {
+                assert_eq!(hidden_calls, HiddenCallCounts::default());
+            }
+            other => panic!("not a done: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_done_with_partial_hidden_calls_reads_the_rest_as_zero() {
+        let data = r#"{"hidden_calls":{"compaction":1,"total":1},"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#;
+        match ChatStreamEvent::from_sse_parts("done", data) {
+            Some(ChatStreamEvent::Done { hidden_calls, .. }) => assert_eq!(
+                hidden_calls,
+                HiddenCallCounts {
+                    compaction: 1,
+                    total: 1,
+                    ..HiddenCallCounts::default()
+                }
+            ),
+            other => panic!("not a done: {other:?}"),
+        }
     }
 
     /// The stream contract in `docs/http-api.md` is the wire form: each
