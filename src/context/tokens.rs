@@ -13,6 +13,12 @@ pub(crate) const MIN_MESSAGES_FOR_COMPACTION: usize = 30;
 /// far over budget it still is.
 pub(crate) const MIN_KEPT_MESSAGES: usize = 2;
 
+/// A trim drops to `TRIM_TARGET_NUM / TRIM_TARGET_DEN` of the context budget,
+/// not to the budget itself, so the next few turns fit before the trigger
+/// (over the budget) fires again.
+pub(crate) const TRIM_TARGET_NUM: usize = 3;
+pub(crate) const TRIM_TARGET_DEN: usize = 4;
+
 /// Rough chars-per-token estimate for English text.
 pub(crate) const CHARS_PER_TOKEN: usize = 4;
 
