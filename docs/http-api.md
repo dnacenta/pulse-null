@@ -38,19 +38,20 @@ burst of 10, then 2 per second.
 Every response also carries `hidden_calls`:
 
 ```json
-{ "hidden_calls": { "compaction": 1, "fallback": 0, "extraction_runs": 1, "extraction_tokens": 5120, "background_cli": 2, "total": 4 } }
+{ "hidden_calls": { "compaction": 1, "fallback": 0, "extraction_runs": 1, "extraction_tokens": 5120, "background_cli": 2, "plugin_turns": 1, "total": 5 } }
 ```
 
-`hidden_calls` counts the model calls this pulse made that no caller asked for, since its previous `POST /chat` response or stream `done`. The field is always present, and every value is an unsigned integer.
+`hidden_calls` counts the model calls this pulse made that no caller asked for, since the counts were last taken. The field is always present, and every value is an unsigned integer. A field missing from the object reads as zero.
 
 - `compaction`: compaction summary invokes, failed ones included.
 - `fallback`: refusal-fallback invokes.
-- `extraction_runs`: archive extractions.
-- `extraction_tokens`: the tokens those extractions spent: measured, or estimated where the provider reported nothing.
+- `extraction_runs`: archive extractions that may have reached a model. That is an archive extracted, one whose every chunk failed, one that timed out, or one that ended in a store or other error that may have followed a model call. An archive with nothing pending, a missing extraction provider, and an archive refused before the call (the pulse is isolated, extraction is paused for the day, or the daily token budget is spent) are not runs.
+- `extraction_tokens`: the tokens those runs spent, as the extractor reports them: measured, or estimated where the provider reported nothing. A run that timed out or ended in an error adds 0. The extractor reports no spend for a run it did not finish, and how far such a run got is unknown, so there is nothing sound to estimate from.
 - `background_cli`: agent-CLI model calls spawned outside a conversation turn, such as scheduled tasks, intents and peer dialogues. A turn's own call is not one.
-- `total`: `compaction + fallback + extraction_runs + background_cli`. Tokens are not calls.
+- `plugin_turns`: turns a plugin ran in-process, such as the text and voice plugins. A plugin turn answers the plugin, which has nowhere to show `hidden_calls`, so the turn takes nothing and its own model call is counted here. Its compaction and fallback are counted as usual.
+- `total`: `compaction + fallback + extraction_runs + background_cli + plugin_turns`. Tokens are not calls.
 
-The counts are the delta since the pulse's previous response, taken when this response is built. Each hidden call is reported exactly once, so the counts are exact per turn for a caller that sends one turn at a time. Concurrent callers share them: a call may appear in another caller's response. A failed turn and a turn a plugin runs in-process take nothing; their counts go to the next response. The counts live in memory: a restart resets them to zero, and whatever was counted but not yet reported is lost.
+Reading the counts resets them. The next response built takes them all, whoever its caller is: the owner, a peer, a voice client or a guest. They are taken as one snapshot, so the run and the tokens of one extraction always arrive together. The counts are exact per turn when one caller sends one turn at a time; with several callers, a call may appear in another caller's response. A failed turn, and a stream that ends before `done`, take nothing; the counts go to the next response. Delivery is at most once: counts taken for a response whose connection then drops are lost, not carried over. The counts live in memory: a restart resets them to zero, and whatever was counted but not yet reported is lost.
 
 ## POST /api/chat/stream
 
@@ -107,7 +108,7 @@ event: reset
 data: {"reason":"error"}
 
 event: done
-data: {"hidden_calls":{"background_cli":0,"compaction":1,"extraction_runs":0,"extraction_tokens":0,"fallback":0,"total":1},"isolation":false,"model":"m","text":"Hello","tokens_in":3,"tokens_out":null,"truncated":true}
+data: {"hidden_calls":{"background_cli":0,"compaction":1,"extraction_runs":0,"extraction_tokens":0,"fallback":0,"plugin_turns":0,"total":1},"isolation":false,"model":"m","text":"Hello","tokens_in":3,"tokens_out":null,"truncated":true}
 
 event: error
 data: {"message":"upstream model error","status":500}

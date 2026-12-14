@@ -1680,7 +1680,7 @@ async fn e2e_chat_body_unchanged() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        r#"{"response":"Hello from mock!","model":"mock-model","input_tokens":10,"output_tokens":5,"hidden_calls":{"compaction":0,"fallback":0,"extraction_runs":0,"extraction_tokens":0,"background_cli":0,"total":0}}"#
+        r#"{"response":"Hello from mock!","model":"mock-model","input_tokens":10,"output_tokens":5,"hidden_calls":{"compaction":0,"fallback":0,"extraction_runs":0,"extraction_tokens":0,"background_cli":0,"plugin_turns":0,"total":0}}"#
     );
 }
 
@@ -10143,12 +10143,25 @@ fn hidden_calls_of(body: &str) -> crate::hidden_calls::HiddenCallCounts {
 
 mod hidden_calls_e2e {
     use super::*;
-    // vendor-ok: the background call drives a fake CLI through one real adapter.
+    // vendor-ok: the CLI tests drive a fake CLI through one real adapter.
     use crate::cli_provider::adapters::claude::Claude;
     use crate::cli_provider::CliProvider;
-    use crate::hidden_calls::{HiddenCallCounts, HiddenCalls, HiddenKind};
+    use crate::hidden_calls::{HiddenCallCounts, HiddenCalls};
+    use crate::server::turns::PluginTurn;
     use crate::session_key::SessionKey;
     use pulse_system_types::llm::{MessageContent, Role};
+
+    /// A stand-in agent CLI: the stream format when asked for it, one
+    /// buffered reply otherwise.
+    const FAKE_CLI: &str = r#"cat >/dev/null
+if [[ " $* " == *" stream-json "* ]]; then
+  printf '%s\n' \
+    '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"streamed"}}}' \
+    '{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"streamed"}]}}' \
+    '{"type":"result","subtype":"success","is_error":false,"result":"streamed","usage":{"input_tokens":1,"output_tokens":1}}'
+else
+  printf '%s\n' '{"result":"ok"}'
+fi"#;
 
     fn user(text: &str) -> Message {
         Message {
@@ -10156,6 +10169,80 @@ mod hidden_calls_e2e {
             content: MessageContent::Text(text.to_string()),
             source: None,
         }
+    }
+
+    fn counts(set: impl FnOnce(&mut HiddenCallCounts)) -> HiddenCallCounts {
+        let mut counts = HiddenCallCounts::default();
+        set(&mut counts);
+        counts
+    }
+
+    /// A state whose provider is a CLI provider spawning [`FAKE_CLI`],
+    /// counting on the state's own ledger.
+    async fn cli_state(root: &std::path::Path, config: Config) -> Arc<AppState> {
+        let bin = root.join("fake-cli");
+        crate::cli_provider::fake_cli::write_script(&bin, FAKE_CLI);
+        let ledger = Arc::new(HiddenCalls::default());
+        let provider = CliProvider::new(
+            // vendor-ok: any real adapter's argv will do.
+            Box::new(Claude),
+            Some(bin.display().to_string()),
+            "m".to_string(),
+            root.to_path_buf(),
+        )
+        .with_hidden_calls(Arc::clone(&ledger));
+        let mut state = build_state_boxed_with_config(
+            root.to_path_buf(),
+            Box::new(provider),
+            ToolRegistry::new(),
+            config,
+        )
+        .await;
+        Arc::get_mut(&mut state)
+            .expect("a fresh state has one owner")
+            .hidden_calls = ledger;
+        state
+    }
+
+    /// A model call made outside any turn, as a scheduled task makes one.
+    async fn background_call(state: &AppState) {
+        let reply = state
+            .provider
+            .invoke("sys", &[user("a scheduled task")], 64, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.text(), "ok");
+    }
+
+    /// Forty earlier messages on the owner's session: over any small
+    /// budget, and enough for one compaction.
+    async fn seed_owner_session(state: &AppState) {
+        let owner = state
+            .session_store
+            .get_or_create_by_key(SessionKey::owner().as_str(), "tui", "owner")
+            .await;
+        owner
+            .write()
+            .await
+            .data
+            .messages
+            .extend((0..40).map(|i| user(&format!("earlier message {i}"))));
+    }
+
+    /// The `done` data of one owner stream turn.
+    async fn stream_done(app: &Router, message: &str) -> serde_json::Value {
+        let response = post_chat_stream_on(app, "tui", message).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let frames = sse_frames(&String::from_utf8_lossy(&bytes));
+        let done = &frames[frame_index(&frames, |event, _| event == "done")].1;
+        serde_json::from_str(done).unwrap()
+    }
+
+    fn done_hidden_calls(done: &serde_json::Value) -> HiddenCallCounts {
+        serde_json::from_value(done["hidden_calls"].clone()).unwrap()
     }
 
     #[tokio::test]
@@ -10190,16 +10277,7 @@ mod hidden_calls_e2e {
             config,
         )
         .await;
-        let owner = state
-            .session_store
-            .get_or_create_by_key(SessionKey::owner().as_str(), "tui", "owner")
-            .await;
-        owner
-            .write()
-            .await
-            .data
-            .messages
-            .extend((0..40).map(|i| user(&format!("earlier message {i}"))));
+        seed_owner_session(&state).await;
         let app = build_app(Arc::clone(&state));
 
         let (status, body) = post_chat_on(&app, "tui", "compact first").await;
@@ -10207,11 +10285,7 @@ mod hidden_calls_e2e {
         assert!(body.contains("answered after compaction"), "{body}");
         assert_eq!(
             hidden_calls_of(&body),
-            HiddenCallCounts {
-                compaction: 1,
-                total: 1,
-                ..HiddenCallCounts::default()
-            }
+            counts(|c| (c.compaction, c.total) = (1, 1))
         );
 
         let (status, body) = post_chat_on(&app, "tui", "and now?").await;
@@ -10220,55 +10294,40 @@ mod hidden_calls_e2e {
         assert_eq!(hidden_calls_of(&body), HiddenCallCounts::default());
     }
 
+    /// With a CLI provider the compaction summary is a spawn inside the
+    /// turn: counted once as compaction, never as a background call.
+    #[tokio::test]
+    async fn a_cli_compaction_inside_a_turn_is_compaction_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.llm.context_budget = 100;
+        let state = cli_state(dir.path(), config).await;
+        seed_owner_session(&state).await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", "compact first").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            hidden_calls_of(&body),
+            counts(|c| (c.compaction, c.total) = (1, 1))
+        );
+    }
+
     /// A CLI model call made outside a turn (a scheduled task, an intent) is
     /// a hidden call, reported once by the next response. A turn's own CLI
     /// call is not one.
     #[tokio::test]
     async fn a_cli_call_outside_a_turn_is_reported_once() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("fake-cli");
-        crate::cli_provider::fake_cli::write_script(
-            &bin,
-            r#"cat >/dev/null
-printf '%s\n' '{"result":"ok"}'"#,
-        );
-        let ledger = Arc::new(HiddenCalls::default());
-        let provider = CliProvider::new(
-            // vendor-ok: any real adapter's buffered argv will do.
-            Box::new(Claude),
-            Some(bin.display().to_string()),
-            "m".to_string(),
-            dir.path().to_path_buf(),
-        )
-        .with_hidden_calls(Arc::clone(&ledger));
-        let mut state = build_state_boxed_with_config(
-            dir.path().to_path_buf(),
-            Box::new(provider),
-            ToolRegistry::new(),
-            test_config(),
-        )
-        .await;
-        Arc::get_mut(&mut state)
-            .expect("a fresh state has one owner")
-            .hidden_calls = ledger;
+        let state = cli_state(dir.path(), test_config()).await;
         let app = build_app(Arc::clone(&state));
 
-        let background = state
-            .provider
-            .invoke("sys", &[user("a scheduled task")], 64, None)
-            .await
-            .unwrap();
-        assert_eq!(background.text(), "ok");
-
+        background_call(&state).await;
         let (status, body) = post_chat_on(&app, "tui", "hello").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             hidden_calls_of(&body),
-            HiddenCallCounts {
-                background_cli: 1,
-                total: 1,
-                ..HiddenCallCounts::default()
-            }
+            counts(|c| (c.background_cli, c.total) = (1, 1))
         );
 
         let (status, body) = post_chat_on(&app, "tui", "again").await;
@@ -10280,6 +10339,26 @@ printf '%s\n' '{"result":"ok"}'"#,
         );
     }
 
+    /// The same through the stream: the turn's own streamed spawn is not
+    /// counted, and the spawn outside the turn appears once, in `done`.
+    #[tokio::test]
+    async fn the_stream_reports_a_spawn_outside_the_turn_and_not_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = cli_state(dir.path(), test_config()).await;
+        let app = build_app(Arc::clone(&state));
+
+        background_call(&state).await;
+        let done = stream_done(&app, "hello").await;
+        assert_eq!(done["text"], "streamed", "{done}");
+        assert_eq!(
+            done_hidden_calls(&done),
+            counts(|c| (c.background_cli, c.total) = (1, 1))
+        );
+
+        let done = stream_done(&app, "again").await;
+        assert_eq!(done_hidden_calls(&done), HiddenCallCounts::default());
+    }
+
     /// The stream's `done` takes the hidden calls as `/chat` does, and the
     /// next response starts from zero.
     #[tokio::test]
@@ -10287,28 +10366,56 @@ printf '%s\n' '{"result":"ok"}'"#,
         let dir = tempfile::tempdir().unwrap();
         let provider = MockProvider::new(vec![mock_text("streamed"), mock_text("plain")]);
         let state = build_state_in(dir.path().to_path_buf(), provider, ToolRegistry::new()).await;
-        state.hidden_calls.record(HiddenKind::ExtractionRuns, 1);
-        state.hidden_calls.record(HiddenKind::ExtractionTokens, 700);
+        state.hidden_calls.record_extraction(true, 700);
         let app = build_app(Arc::clone(&state));
 
-        let response = post_chat_stream_on(&app, "tui", "hello").await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let frames = sse_frames(&String::from_utf8_lossy(&bytes));
-        let done = &frames[frame_index(&frames, |event, _| event == "done")].1;
-        let data: serde_json::Value = serde_json::from_str(done).unwrap();
+        let done = stream_done(&app, "hello").await;
         assert_eq!(
-            data["hidden_calls"],
+            done["hidden_calls"],
             serde_json::json!({
                 "background_cli": 0,
                 "compaction": 0,
                 "extraction_runs": 1,
                 "extraction_tokens": 700,
                 "fallback": 0,
+                "plugin_turns": 0,
                 "total": 1,
             })
+        );
+
+        let (status, body) = post_chat_on(&app, "tui", "again").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hidden_calls_of(&body), HiddenCallCounts::default());
+    }
+
+    /// A plugin's in-process turn takes nothing; its own model call is
+    /// counted once in `plugin_turns`, for the next `/chat`.
+    #[tokio::test]
+    async fn a_plugin_turn_is_counted_for_the_next_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = MockProvider::new(vec![
+            mock_text("plugin reply"),
+            mock_text("chat reply"),
+            mock_text("chat again"),
+        ]);
+        let state = build_state_in(dir.path().to_path_buf(), provider, ToolRegistry::new()).await;
+        state.turns.bind(&state);
+        let app = build_app(Arc::clone(&state));
+        let plugin = state.turns.for_plugin("text-plugin", "lobby").unwrap();
+
+        let turn = PluginTurn {
+            message: "hello".to_string(),
+            sender: Some("someone".to_string()),
+        };
+        let reply = plugin.run(turn, None).await.unwrap();
+        assert_eq!(reply.response, "plugin reply");
+        assert_eq!(reply.hidden_calls, HiddenCallCounts::default());
+
+        let (status, body) = post_chat_on(&app, "tui", "hello").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            hidden_calls_of(&body),
+            counts(|c| (c.plugin_turns, c.total) = (1, 1))
         );
 
         let (status, body) = post_chat_on(&app, "tui", "again").await;

@@ -58,7 +58,7 @@ pub struct ChatResponse {
     pub fallback_used: bool,
     /// Model calls no caller asked for since this pulse's previous `/chat`
     /// response or stream `done`. Those two take them; a plugin turn
-    /// leaves them for the next.
+    /// leaves them for the next, and is itself counted in `plugin_turns`.
     pub hidden_calls: HiddenCallCounts,
 }
 
@@ -146,6 +146,17 @@ pub async fn chat(
 fn with_hidden_calls(ledger: &HiddenCalls, mut response: ChatResponse) -> ChatResponse {
     response.hidden_calls = ledger.take();
     response
+}
+
+/// A turn a plugin runs in-process answers the plugin, which has nowhere to
+/// show `hidden_calls`: its own model call is counted for the next `/chat`
+/// response or stream `done` instead. Every other identity's turn answers a
+/// caller that takes the counts itself.
+fn count_plugin_turn(ledger: &HiddenCalls, who: &AuthIdentity) {
+    match who {
+        AuthIdentity::Plugin { .. } => ledger.record(HiddenKind::PluginTurns, 1),
+        AuthIdentity::Owner | AuthIdentity::Peer(_) | AuthIdentity::Voice => {}
+    }
 }
 
 /// Channels whose session is the owner's by construction.
@@ -426,6 +437,7 @@ async fn run_resolved_turn(
         }
         progress
     });
+    count_plugin_turn(&state.hidden_calls, admitted.identity());
     let outcome = invoke_turn_with_refusal_fallback(
         &mut session.data,
         state.provider.as_ref(),

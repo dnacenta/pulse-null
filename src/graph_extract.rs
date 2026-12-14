@@ -57,7 +57,7 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::hidden_calls::{HiddenCalls, HiddenKind};
+use crate::hidden_calls::HiddenCalls;
 
 /// Archives waiting beyond the one in flight. More than this and the newest
 /// is left for a backfill rather than queued without bound.
@@ -597,9 +597,10 @@ impl Inner {
 
         let attempt =
             tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number)).await;
-        if reached_a_model(&attempt) {
-            self.hidden_calls.record(HiddenKind::ExtractionRuns, 1);
-        }
+        let ran = may_have_called_a_model(&attempt);
+        // A timed-out run adds 0 tokens: the extractor reports no spend for a
+        // run it did not finish, its per-call estimates and its chunking are
+        // its own, and how far the run got is unknown.
         let result = attempt.unwrap_or_else(|_| {
             Err(ExtractArchiveError::Recall(
                 recall_echo::error::RecallError::Other(format!(
@@ -614,8 +615,7 @@ impl Inner {
             Ok(ExtractOutcome::NothingPending) => 0,
             Err(err) => err.tokens_spent(),
         };
-        self.hidden_calls
-            .record(HiddenKind::ExtractionTokens, spent);
+        self.hidden_calls.record_extraction(ran, spent);
         let spent_today = if spent > 0 {
             self.budget.charge(&self.ledger, today, spent)
         } else {
@@ -662,16 +662,19 @@ impl Inner {
     }
 }
 
-/// Whether an extraction attempt called a model: it extracted, spent on
-/// chunks that all failed, or was still running when it timed out. Nothing
-/// pending, no usable provider, or a store error is not a model call.
-fn reached_a_model(attempt: &Result<ExtractResult, tokio::time::error::Elapsed>) -> bool {
-    matches!(
-        attempt,
+/// Whether an extraction attempt may have called a model, failing toward
+/// yes. Only the outcomes known to stop before any call say no: nothing
+/// pending, and no usable provider. A store error says yes, because marking
+/// the archive extracted can fail after the model ran.
+fn may_have_called_a_model(attempt: &Result<ExtractResult, tokio::time::error::Elapsed>) -> bool {
+    match attempt {
+        Ok(Ok(ExtractOutcome::NothingPending))
+        | Ok(Err(ExtractArchiveError::ProviderUnavailable(_))) => false,
         Ok(Ok(ExtractOutcome::Extracted(_)))
-            | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
-            | Err(_)
-    )
+        | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
+        | Ok(Err(ExtractArchiveError::Recall(_)))
+        | Err(_) => true,
+    }
 }
 
 fn log_extracted(log_number: u32, extraction: &ArchiveExtraction, budget: &str) {
@@ -975,10 +978,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_store_error_is_no_hidden_call() {
-        let store = recall_echo::error::RecallError::Other("graph open failed".into());
+    async fn a_store_error_after_the_model_counts_a_run() {
+        let store =
+            recall_echo::error::RecallError::Other("marking archive 1 extracted failed".into());
         let counts = hidden_calls_after(Err(ExtractArchiveError::Recall(store))).await;
-        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 0, "the error reports no spend");
+    }
+
+    #[tokio::test]
+    async fn an_error_not_known_to_be_pre_call_counts_a_run() {
+        let io = std::io::Error::other("archive vanished mid-run");
+        let counts = hidden_calls_after(Err(ExtractArchiveError::Recall(io.into()))).await;
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
     }
 
     #[tokio::test]

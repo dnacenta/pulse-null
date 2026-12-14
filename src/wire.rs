@@ -200,6 +200,7 @@ fn hidden_calls_json(counts: &HiddenCallCounts) -> serde_json::Value {
         ("extraction_runs", counts.extraction_runs),
         ("extraction_tokens", counts.extraction_tokens),
         ("fallback", counts.fallback),
+        ("plugin_turns", counts.plugin_turns),
         ("total", counts.total),
     ];
     let mut map = serde_json::Map::new();
@@ -568,7 +569,8 @@ mod tests {
                     extraction_runs: 3,
                     extraction_tokens: 4_000,
                     background_cli: 5,
-                    total: 11,
+                    plugin_turns: 6,
+                    total: 17,
                 },
             },
             ChatStreamEvent::Error {
@@ -602,7 +604,8 @@ mod tests {
                 compaction: 1,
                 extraction_tokens: 900,
                 background_cli: 2,
-                total: 3,
+                plugin_turns: 1,
+                total: 4,
                 ..HiddenCallCounts::default()
             },
         };
@@ -610,7 +613,7 @@ mod tests {
         assert_eq!(name, "done");
         assert_eq!(
             data,
-            r#"{"hidden_calls":{"background_cli":2,"compaction":1,"extraction_runs":0,"extraction_tokens":900,"fallback":0,"total":3},"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#
+            r#"{"hidden_calls":{"background_cli":2,"compaction":1,"extraction_runs":0,"extraction_tokens":900,"fallback":0,"plugin_turns":1,"total":4},"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#
         );
     }
 
@@ -621,6 +624,22 @@ mod tests {
             Some(ChatStreamEvent::Done { hidden_calls, .. }) => {
                 assert_eq!(hidden_calls, HiddenCallCounts::default());
             }
+            other => panic!("not a done: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_done_with_partial_hidden_calls_reads_the_rest_as_zero() {
+        let data = r#"{"hidden_calls":{"compaction":1,"total":1},"isolation":false,"model":"m","text":"hi","tokens_in":null,"tokens_out":null,"truncated":false}"#;
+        match ChatStreamEvent::from_sse_parts("done", data) {
+            Some(ChatStreamEvent::Done { hidden_calls, .. }) => assert_eq!(
+                hidden_calls,
+                HiddenCallCounts {
+                    compaction: 1,
+                    total: 1,
+                    ..HiddenCallCounts::default()
+                }
+            ),
             other => panic!("not a done: {other:?}"),
         }
     }

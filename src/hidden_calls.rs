@@ -1,91 +1,97 @@
 //! Model calls a pulse makes that no `/chat` caller asked for: compaction
-//! summaries, refusal fallbacks, archive extraction, and agent-CLI calls
-//! made outside a conversation turn. Each is counted where it happens and
-//! reported once, as `hidden_calls` on the next `/chat` response or stream
-//! `done` of the same pulse.
+//! summaries, refusal fallbacks, archive extraction, agent-CLI calls made
+//! outside a conversation turn, and the turns plugins run in-process. Each
+//! is counted where it happens and reported once, as `hidden_calls` on the
+//! next `/chat` response or stream `done` of the same pulse.
 //!
 //! The counts live in memory only. A restart starts from zero, and whatever
 //! was counted but not yet reported is lost with it.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-/// What one count is of.
+/// What one count is of. An archive extraction has its own
+/// [`HiddenCalls::record_extraction`], so its run and its tokens move
+/// together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HiddenKind {
     /// A compaction summary invoke, whether or not it succeeded.
     Compaction,
     /// A refusal-fallback invoke.
     Fallback,
-    /// An archive extraction.
-    ExtractionRuns,
-    /// Tokens an archive extraction spent: measured, or estimated where the
-    /// provider reported nothing.
-    ExtractionTokens,
     /// An agent-CLI model call spawned outside a conversation turn.
     BackgroundCli,
+    /// A turn a plugin ran in-process. Its reply goes to the plugin, which
+    /// has nowhere to show `hidden_calls`, so its own model call is one.
+    PluginTurns,
 }
 
-/// One pulse's hidden-call counters since a response last took them.
+/// One pulse's hidden-call counts since a response last took them, behind
+/// one lock: a take is a single snapshot.
 #[derive(Debug, Default)]
 pub struct HiddenCalls {
-    compaction: AtomicU64,
-    fallback: AtomicU64,
-    extraction_runs: AtomicU64,
-    extraction_tokens: AtomicU64,
-    background_cli: AtomicU64,
+    counts: Mutex<HiddenCallCounts>,
 }
 
-/// The counts one response reports.
+/// The counts one response reports. A field missing on the wire reads as
+/// zero.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HiddenCallCounts {
     pub compaction: u64,
     pub fallback: u64,
     pub extraction_runs: u64,
     pub extraction_tokens: u64,
     pub background_cli: u64,
-    /// `compaction + fallback + extraction_runs + background_cli`. Tokens
-    /// are not calls.
+    pub plugin_turns: u64,
+    /// `compaction + fallback + extraction_runs + background_cli +
+    /// plugin_turns`, set when the counts are taken. Tokens are not calls.
     pub total: u64,
 }
 
 impl HiddenCalls {
     /// Count `n` of `kind`.
     pub fn record(&self, kind: HiddenKind, n: u64) {
-        self.counter(kind).fetch_add(n, Ordering::Relaxed);
+        let mut counts = self.lock();
+        let counter = match kind {
+            HiddenKind::Compaction => &mut counts.compaction,
+            HiddenKind::Fallback => &mut counts.fallback,
+            HiddenKind::BackgroundCli => &mut counts.background_cli,
+            HiddenKind::PluginTurns => &mut counts.plugin_turns,
+        };
+        *counter = counter.saturating_add(n);
     }
 
-    /// Everything counted since the last take, leaving zero behind. Each
-    /// counter is swapped on its own: a call counted while this runs is in
-    /// this take or the next, never both and never neither.
+    /// One archive extraction: a run when it may have called a model, and
+    /// the tokens it spent, in one update so a take never splits them.
+    pub fn record_extraction(&self, run: bool, tokens: u64) {
+        let mut counts = self.lock();
+        counts.extraction_runs = counts.extraction_runs.saturating_add(u64::from(run));
+        counts.extraction_tokens = counts.extraction_tokens.saturating_add(tokens);
+    }
+
+    /// Everything counted since the last take, as one snapshot, leaving
+    /// zero behind. A call counted while this runs is in this take or the
+    /// next, never both and never neither.
     #[must_use]
     pub fn take(&self) -> HiddenCallCounts {
-        let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
-        let compaction = take(&self.compaction);
-        let fallback = take(&self.fallback);
-        let extraction_runs = take(&self.extraction_runs);
-        let extraction_tokens = take(&self.extraction_tokens);
-        let background_cli = take(&self.background_cli);
-        HiddenCallCounts {
-            compaction,
-            fallback,
-            extraction_runs,
-            extraction_tokens,
-            background_cli,
-            total: compaction + fallback + extraction_runs + background_cli,
-        }
+        let mut counts = std::mem::take(&mut *self.lock());
+        counts.total = [
+            counts.compaction,
+            counts.fallback,
+            counts.extraction_runs,
+            counts.background_cli,
+            counts.plugin_turns,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add);
+        counts
     }
 
-    fn counter(&self, kind: HiddenKind) -> &AtomicU64 {
-        match kind {
-            HiddenKind::Compaction => &self.compaction,
-            HiddenKind::Fallback => &self.fallback,
-            HiddenKind::ExtractionRuns => &self.extraction_runs,
-            HiddenKind::ExtractionTokens => &self.extraction_tokens,
-            HiddenKind::BackgroundCli => &self.background_cli,
-        }
+    fn lock(&self) -> MutexGuard<'_, HiddenCallCounts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -110,13 +116,14 @@ pub fn inside_turn() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
-    const KINDS: [HiddenKind; 5] = [
+    const KINDS: [HiddenKind; 4] = [
         HiddenKind::Compaction,
         HiddenKind::Fallback,
-        HiddenKind::ExtractionRuns,
-        HiddenKind::ExtractionTokens,
         HiddenKind::BackgroundCli,
+        HiddenKind::PluginTurns,
     ];
 
     #[test]
@@ -129,9 +136,11 @@ mod tests {
         let ledger = HiddenCalls::default();
         ledger.record(HiddenKind::Compaction, 1);
         ledger.record(HiddenKind::Fallback, 2);
-        ledger.record(HiddenKind::ExtractionRuns, 3);
-        ledger.record(HiddenKind::ExtractionTokens, 4_000);
+        ledger.record_extraction(true, 4_000);
+        ledger.record_extraction(true, 0);
+        ledger.record_extraction(false, 0);
         ledger.record(HiddenKind::BackgroundCli, 5);
+        ledger.record(HiddenKind::PluginTurns, 6);
         ledger.record(HiddenKind::Compaction, 1);
 
         assert_eq!(
@@ -139,10 +148,11 @@ mod tests {
             HiddenCallCounts {
                 compaction: 2,
                 fallback: 2,
-                extraction_runs: 3,
+                extraction_runs: 2,
                 extraction_tokens: 4_000,
                 background_cli: 5,
-                total: 12,
+                plugin_turns: 6,
+                total: 17,
             }
         );
     }
@@ -153,7 +163,12 @@ mod tests {
         for kind in KINDS {
             ledger.record(kind, 7);
         }
-        assert_eq!(ledger.take().total, 28);
+        ledger.record_extraction(true, 7);
+        assert_eq!(
+            ledger.take().total,
+            4 * 7 + 1,
+            "one run; tokens are not calls"
+        );
         assert_eq!(ledger.take(), HiddenCallCounts::default());
 
         ledger.record(HiddenKind::BackgroundCli, 1);
@@ -161,42 +176,21 @@ mod tests {
         assert_eq!((next.background_cli, next.total), (1, 1));
     }
 
+    /// Writers record every kind while a taker takes: summed over all
+    /// takes, each count appears exactly once.
     #[test]
     fn concurrent_takes_report_every_count_exactly_once() {
         const WRITERS: u64 = 4;
         const PER_WRITER: u64 = 5_000;
-        let ledger = std::sync::Arc::new(HiddenCalls::default());
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let taker = {
-            let ledger = std::sync::Arc::clone(&ledger);
-            let done = std::sync::Arc::clone(&done);
-            std::thread::spawn(move || {
-                let mut seen = Vec::new();
-                while !done.load(Ordering::SeqCst) {
-                    seen.push(ledger.take());
+        let ledger = Arc::new(HiddenCalls::default());
+        let seen = take_while_writing(&ledger, WRITERS, |ledger| {
+            for _ in 0..PER_WRITER {
+                for kind in KINDS {
+                    ledger.record(kind, 1);
                 }
-                seen
-            })
-        };
-        let writers: Vec<_> = (0..WRITERS)
-            .map(|_| {
-                let ledger = std::sync::Arc::clone(&ledger);
-                std::thread::spawn(move || {
-                    for _ in 0..PER_WRITER {
-                        for kind in KINDS {
-                            ledger.record(kind, 1);
-                        }
-                    }
-                })
-            })
-            .collect();
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        done.store(true, Ordering::SeqCst);
-        let mut seen = taker.join().unwrap();
-        seen.push(ledger.take());
+                ledger.record_extraction(true, 1);
+            }
+        });
 
         let sum = |field: fn(&HiddenCallCounts) -> u64| seen.iter().map(field).sum::<u64>();
         let each = WRITERS * PER_WRITER;
@@ -205,10 +199,61 @@ mod tests {
         assert_eq!(sum(|c| c.extraction_runs), each);
         assert_eq!(sum(|c| c.extraction_tokens), each);
         assert_eq!(sum(|c| c.background_cli), each);
-        assert_eq!(sum(|c| c.total), 4 * each);
+        assert_eq!(sum(|c| c.plugin_turns), each);
+        assert_eq!(sum(|c| c.total), 5 * each);
+        assert!(seen.iter().all(|c| c.total
+            == c.compaction + c.fallback + c.extraction_runs + c.background_cli + c.plugin_turns));
+    }
+
+    /// One extraction's run and its tokens are always taken together: no
+    /// snapshot holds the tokens of a run it does not count.
+    #[test]
+    fn an_extraction_run_and_its_tokens_are_taken_together() {
+        const TOKENS: u64 = 250;
+        let ledger = Arc::new(HiddenCalls::default());
+        let seen = take_while_writing(&ledger, 2, |ledger| {
+            for _ in 0..10_000 {
+                ledger.record_extraction(true, TOKENS);
+            }
+        });
         assert!(seen
             .iter()
-            .all(|c| c.total == c.compaction + c.fallback + c.extraction_runs + c.background_cli));
+            .all(|c| c.extraction_tokens == c.extraction_runs * TOKENS));
+        assert_eq!(seen.iter().map(|c| c.extraction_runs).sum::<u64>(), 20_000);
+    }
+
+    /// Run `writers` threads of `write` against `ledger` while one thread
+    /// takes in a loop; every take, the final one included.
+    fn take_while_writing(
+        ledger: &Arc<HiddenCalls>,
+        writers: u64,
+        write: fn(&HiddenCalls),
+    ) -> Vec<HiddenCallCounts> {
+        let done = Arc::new(AtomicBool::new(false));
+        let taker = {
+            let ledger = Arc::clone(ledger);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    seen.push(ledger.take());
+                }
+                seen
+            })
+        };
+        let handles: Vec<_> = (0..writers)
+            .map(|_| {
+                let ledger = Arc::clone(ledger);
+                std::thread::spawn(move || write(&ledger))
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        let mut seen = taker.join().unwrap();
+        seen.push(ledger.take());
+        seen
     }
 
     #[tokio::test]
@@ -239,8 +284,25 @@ mod tests {
                 "extraction_runs": 0,
                 "extraction_tokens": 0,
                 "background_cli": 0,
+                "plugin_turns": 0,
                 "total": 1,
             })
         );
+    }
+
+    #[test]
+    fn a_partial_object_parses_with_the_rest_zero() {
+        let counts: HiddenCallCounts =
+            serde_json::from_str(r#"{"compaction":2,"total":2}"#).unwrap();
+        assert_eq!(
+            counts,
+            HiddenCallCounts {
+                compaction: 2,
+                total: 2,
+                ..HiddenCallCounts::default()
+            }
+        );
+        let empty: HiddenCallCounts = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, HiddenCallCounts::default());
     }
 }
