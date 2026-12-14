@@ -664,8 +664,10 @@ impl Inner {
 
 /// Whether an extraction attempt may have called a model, failing toward
 /// yes. Only the outcomes known to stop before any call say no: nothing
-/// pending, and no usable provider. A store error says yes, because marking
-/// the archive extracted can fail after the model ran.
+/// pending, and no usable provider. Every `Recall` error says yes, because
+/// the error does not say whether a model ran: marking the archive extracted
+/// can fail after the calls, and a missing archive or a graph not yet set up
+/// fails before any.
 fn may_have_called_a_model(attempt: &Result<ExtractResult, tokio::time::error::Elapsed>) -> bool {
     match attempt {
         Ok(Ok(ExtractOutcome::NothingPending))

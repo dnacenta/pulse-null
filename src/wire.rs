@@ -194,14 +194,25 @@ fn json_opt_u32(n: Option<u32>) -> serde_json::Value {
 /// `hidden_calls` with its keys in alphabetical order, like every other
 /// object on the stream.
 fn hidden_calls_json(counts: &HiddenCallCounts) -> serde_json::Value {
+    // Every field named: a new one breaks the build instead of being left
+    // off the wire.
+    let HiddenCallCounts {
+        compaction,
+        fallback,
+        extraction_runs,
+        extraction_tokens,
+        background_cli,
+        plugin_turns,
+        total,
+    } = *counts;
     let fields = [
-        ("background_cli", counts.background_cli),
-        ("compaction", counts.compaction),
-        ("extraction_runs", counts.extraction_runs),
-        ("extraction_tokens", counts.extraction_tokens),
-        ("fallback", counts.fallback),
-        ("plugin_turns", counts.plugin_turns),
-        ("total", counts.total),
+        ("background_cli", background_cli),
+        ("compaction", compaction),
+        ("extraction_runs", extraction_runs),
+        ("extraction_tokens", extraction_tokens),
+        ("fallback", fallback),
+        ("plugin_turns", plugin_turns),
+        ("total", total),
     ];
     let mut map = serde_json::Map::new();
     for (key, value) in fields {

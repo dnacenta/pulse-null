@@ -223,7 +223,7 @@ mod tests {
     }
 
     /// Run `writers` threads of `write` against `ledger` while one thread
-    /// takes in a loop; every take, the final one included.
+    /// takes in a loop; every non-empty take, then the final one.
     fn take_while_writing(
         ledger: &Arc<HiddenCalls>,
         writers: u64,
@@ -236,7 +236,10 @@ mod tests {
             std::thread::spawn(move || {
                 let mut seen = Vec::new();
                 while !done.load(Ordering::SeqCst) {
-                    seen.push(ledger.take());
+                    let counts = ledger.take();
+                    if counts != HiddenCallCounts::default() {
+                        seen.push(counts);
+                    }
                 }
                 seen
             })
