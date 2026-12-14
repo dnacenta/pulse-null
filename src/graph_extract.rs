@@ -595,23 +595,25 @@ impl Inner {
             }
         }
 
-        let result = tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number))
-            .await
-            .unwrap_or_else(|_| {
-                Err(ExtractArchiveError::Recall(
-                    recall_echo::error::RecallError::Other(format!(
-                        "timed out after {}s",
-                        self.archive_timeout.as_secs()
-                    )),
-                ))
-            });
+        let attempt =
+            tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number)).await;
+        if reached_a_model(&attempt) {
+            self.hidden_calls.record(HiddenKind::ExtractionRuns, 1);
+        }
+        let result = attempt.unwrap_or_else(|_| {
+            Err(ExtractArchiveError::Recall(
+                recall_echo::error::RecallError::Other(format!(
+                    "timed out after {}s",
+                    self.archive_timeout.as_secs()
+                )),
+            ))
+        });
 
         let spent = match &result {
             Ok(ExtractOutcome::Extracted(extraction)) => extraction.total_tokens(),
             Ok(ExtractOutcome::NothingPending) => 0,
             Err(err) => err.tokens_spent(),
         };
-        self.hidden_calls.record(HiddenKind::ExtractionRuns, 1);
         self.hidden_calls
             .record(HiddenKind::ExtractionTokens, spent);
         let spent_today = if spent > 0 {
@@ -658,6 +660,18 @@ impl Inner {
             );
         }
     }
+}
+
+/// Whether an extraction attempt called a model: it extracted, spent on
+/// chunks that all failed, or was still running when it timed out. Nothing
+/// pending, no usable provider, or a store error is not a model call.
+fn reached_a_model(attempt: &Result<ExtractResult, tokio::time::error::Elapsed>) -> bool {
+    matches!(
+        attempt,
+        Ok(Ok(ExtractOutcome::Extracted(_)))
+            | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
+            | Err(_)
+    )
 }
 
 fn log_extracted(log_number: u32, extraction: &ArchiveExtraction, budget: &str) {
@@ -933,6 +947,53 @@ mod tests {
         assert_eq!(counts.extraction_runs, 2);
         assert_eq!(counts.extraction_tokens, 610);
         assert_eq!(counts.total, 2);
+    }
+
+    /// Run archive 1 against `answer` and return the hidden calls it left.
+    async fn hidden_calls_after(answer: ExtractResult) -> crate::hidden_calls::HiddenCallCounts {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![answer], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 0, Arc::clone(&backend), today);
+        extractor.enqueue(1);
+        settle(&extractor).await;
+        assert_eq!(backend.calls(), 1);
+        extractor.inner.hidden_calls.take()
+    }
+
+    #[tokio::test]
+    async fn nothing_pending_is_no_hidden_call() {
+        let counts = hidden_calls_after(Ok(ExtractOutcome::NothingPending)).await;
+        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_missing_provider_is_no_hidden_call() {
+        let unavailable = ExtractArchiveError::ProviderUnavailable("cli not found".into());
+        let counts = hidden_calls_after(Err(unavailable)).await;
+        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_store_error_is_no_hidden_call() {
+        let store = recall_echo::error::RecallError::Other("graph open failed".into());
+        let counts = hidden_calls_after(Err(ExtractArchiveError::Recall(store))).await;
+        assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_extraction_is_a_hidden_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![extracted(1)], Duration::from_secs(60));
+        let today = Arc::new(Mutex::new(day(25)));
+        let mut extractor = extractor(tmp.path(), 0, Arc::clone(&backend), today);
+        Arc::get_mut(&mut extractor.inner).unwrap().archive_timeout = Duration::from_millis(50);
+
+        extractor.enqueue(1);
+        settle(&extractor).await;
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 0, "a timeout measured nothing");
     }
 
     #[tokio::test]
