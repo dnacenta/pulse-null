@@ -37,7 +37,19 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     }
     validate_probe(&config.probe)?;
     validate_receipts(&config.receipts)?;
+    validate_compaction(&config.compaction)?;
     validate_graph(&config.graph)
+}
+
+/// `[compaction] mode` is `summary` or `trim`. The refusal names the key and
+/// never the value.
+fn validate_compaction(compaction: &super::CompactionConfig) -> Result<(), ConfigError> {
+    if !compaction.mode_is_known() {
+        return Err(ConfigError::Validation(
+            "[compaction] mode must be \"summary\" or \"trim\"".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `[graph] server` is `spawn` or `system`. A set `surreal_bin` is absolute.
@@ -397,6 +409,45 @@ mod tests {
         assert!(!message.contains('\n'), "{message}");
         assert!(message.contains("..."), "{message}");
         assert!(!message.contains(&long), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_compaction_mode_names_the_key_not_the_value() {
+        use super::super::test_support::minimal_config;
+        let mut config = minimal_config();
+        assert_eq!(config.compaction.mode, "summary");
+        config.compaction.mode = "summarise-secret-value".into();
+        let message = super::validate(&config).unwrap_err().to_string();
+        assert!(
+            message.ends_with("[compaction] mode must be \"summary\" or \"trim\""),
+            "{message}"
+        );
+        assert!(!message.contains("summarise-secret-value"), "{message}");
+
+        config.compaction.mode = "trim".into();
+        assert!(super::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn a_pulse_toml_with_an_unknown_compaction_mode_is_refused() {
+        let body = "[pulse]\nname = \"Echo\"\nowner_name = \"D\"\nowner_alias = \"D\"\n\
+                    [server]\nport = 3200\n[llm]\n[security]\n\
+                    [compaction]\nmode = \"hunter2\"\n";
+        let config = super::super::Config::from_toml_str(body).unwrap();
+        let message = super::validate(&config).unwrap_err().to_string();
+        assert!(message.contains("[compaction] mode"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+
+        let trim = body.replace("hunter2", "trim");
+        let config = super::super::Config::from_toml_str(&trim).unwrap();
+        assert!(super::validate(&config).is_ok());
+        assert_eq!(config.compaction.mode, "trim");
+        assert_eq!(config.compaction.max_summaries_per_session, 8);
+        assert_eq!(config.compaction.max_summary_input_tokens, 32_000);
+
+        let absent = body.replace("[compaction]\nmode = \"hunter2\"\n", "");
+        let config = super::super::Config::from_toml_str(&absent).unwrap();
+        assert_eq!(config.compaction, super::super::CompactionConfig::default());
     }
 
     #[test]

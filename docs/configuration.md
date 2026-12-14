@@ -46,6 +46,9 @@ Every key:
 | `llm` | `context_budget` | `150000` | Estimated-token ceiling before conversation compaction |
 | `llm` | `fallback_model` | — | Model retried on a usage-policy refusal (empty disables) |
 | `llm` | `fallback_on_refusal` | `true` | Master switch for the refusal fallback |
+| `compaction` | `mode` | `summary` | What a session does once it has at least 30 messages and is over `[llm] context_budget`, with at most one model call per turn. `summary`: one call (at most 2048 output tokens) summarises the newest older messages that fit `max_summary_input_tokens`, while older ones are archived and dropped unread, then the oldest kept messages are archived and dropped until the session is within budget. `trim`: the oldest messages are archived and dropped until the session is within budget, keeping the last 2, with no model call. Every trim drops to 3/4 of `context_budget`, not to the budget itself, so the next turns fit before the trigger fires again; no cut separates a tool call from its result. `summary` also trims once the session has used its summaries, after a failed summary, or after 3 failed summaries in a row (a summary call cut short counts as failed). Any other value is a config error that names the key, not the value |
+| `compaction` | `max_summaries_per_session` | `8` | Summaries a session may make before it only trims. Counted on the session's compactions, trims included; a session reset starts again (`0` = no cap) |
+| `compaction` | `max_summary_input_tokens` | `32000` | Estimated tokens (characters / 4) of older messages one summary reads (`0` = no cap) |
 | `security` | `secret` | — | Enables the `X-Echo-Secret` header check (the owner) |
 | `security` | `voice_secret` | — | Separate `X-Echo-Secret` value for the voice stream pool. Must differ from `secret`. Unset means no voice credential |
 | `security` | `injection_detection` | `true` | Prompt-injection scanning |

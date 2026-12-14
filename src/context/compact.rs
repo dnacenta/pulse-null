@@ -6,12 +6,14 @@ use pulse_system_types::llm::{
 
 use super::micro_compact::micro_compact;
 use super::tokens::{
-    estimate_conversation_tokens, CHARS_PER_TOKEN, COMPACTION_CIRCUIT_BREAKER_THRESHOLD,
-    DEFAULT_CONTEXT_BUDGET, KEEP_RECENT, MAX_REINJECTION_FILES, MAX_REINJECTION_TOKENS_PER_FILE,
-    MIN_MESSAGES_FOR_COMPACTION,
+    estimate_conversation_tokens, estimate_message_tokens, CHARS_PER_TOKEN,
+    COMPACTION_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_CONTEXT_BUDGET, KEEP_RECENT,
+    MAX_REINJECTION_FILES, MAX_REINJECTION_TOKENS_PER_FILE, MIN_KEPT_MESSAGES,
+    MIN_MESSAGES_FOR_COMPACTION, TRIM_TARGET_DEN, TRIM_TARGET_NUM,
 };
+use crate::config::CompactionConfig;
 use crate::hidden_calls::{HiddenCalls, HiddenKind};
-use crate::session_store::RecentFile;
+use crate::session_store::{CompactionMetrics, RecentFile};
 
 /// Result of a Tier 2 AutoCompact pass.
 #[derive(Debug, Clone, Default)]
@@ -29,8 +31,6 @@ pub struct CompactionResult {
     pub circuit_breaker_fired: bool,
     /// Number of files re-injected after compaction.
     pub files_reinjected: usize,
-    /// Updated compaction failure count (caller should write back to session).
-    pub compaction_failures: u32,
 }
 
 /// The structured summarization prompt for Tier 2 AutoCompact.
@@ -58,31 +58,52 @@ it's supposed to be doing right now.";
 
 /// Build the structured summarization prompt from messages being compacted.
 fn build_structured_summary_prompt(messages: &[Message]) -> String {
-    let mut lines = Vec::new();
-    for msg in messages {
-        let role = match msg.role {
-            Role::User => "User",
-            Role::Assistant => "Assistant",
-        };
-        let text = message_to_text(msg);
-        if !text.is_empty() {
-            // Truncate extremely long messages in the summarization input
-            let truncated = if text.len() > crate::utils::CONTENT_TRUNCATE_LEN {
-                format!(
-                    "{}...",
-                    crate::utils::safe_truncate(&text, crate::utils::CONTENT_TRUNCATE_LEN - 3)
-                )
-            } else {
-                text
-            };
-            lines.push(format!("{}: {}", role, truncated));
-        }
-    }
-
+    let lines: Vec<String> = messages.iter().filter_map(summary_line).collect();
     format!(
         "Summarize this conversation using the structured format described in your instructions.\n\n{}",
         lines.join("\n")
     )
+}
+
+/// One message as the summarization prompt shows it, or `None` when it has
+/// no text.
+fn summary_line(msg: &Message) -> Option<String> {
+    let role = match msg.role {
+        Role::User => "User",
+        Role::Assistant => "Assistant",
+    };
+    let text = message_to_text(msg);
+    if text.is_empty() {
+        return None;
+    }
+    // Truncate extremely long messages in the summarization input
+    let truncated = if text.len() > crate::utils::CONTENT_TRUNCATE_LEN {
+        format!(
+            "{}...",
+            crate::utils::safe_truncate(&text, crate::utils::CONTENT_TRUNCATE_LEN - 3)
+        )
+    } else {
+        text
+    };
+    Some(format!("{}: {}", role, truncated))
+}
+
+/// How many of the newest `older` messages fit `max_tokens` of summary
+/// input, measured as the prompt shows them (chars / 4). `0` is no cap.
+fn newest_that_fit(older: &[Message], max_tokens: usize) -> usize {
+    if max_tokens == 0 {
+        return older.len();
+    }
+    let max_chars = max_tokens.saturating_mul(CHARS_PER_TOKEN);
+    let mut used = 0usize;
+    older
+        .iter()
+        .rev()
+        .take_while(|msg| {
+            used += summary_line(msg).map_or(0, |line| line.len() + 1);
+            used <= max_chars
+        })
+        .count()
 }
 
 /// Build file re-injection content from recently accessed files.
@@ -211,65 +232,47 @@ pub struct CompactionParams<'a> {
     pub channel: &'a str,
     /// Session key for archive metadata.
     pub session_key: Option<&'a str>,
-    /// Current consecutive failure count (returned updated in result).
-    pub compaction_failures: u32,
     /// Files to consider for re-injection after compaction.
     pub recently_accessed_files: &'a [RecentFile],
     /// Active plan to re-inject after compaction (survives summarization).
     pub active_plan: Option<&'a str>,
     /// Where the summary invoke is counted as a hidden call.
     pub hidden_calls: &'a HiddenCalls,
+    /// `[compaction]`: the mode, and the caps on summaries and their input.
+    pub policy: &'a CompactionConfig,
 }
 
-/// Compact a conversation by summarizing older messages using a structured prompt.
+/// Bring a conversation that is over its token budget back under it, with
+/// at most one model call.
 ///
 /// If the conversation is under the token budget or too short, returns a default
-/// `CompactionResult` with `compacted = false`. Otherwise, summarizes the oldest
-/// messages (keeping the most recent ones intact), replaces them with a structured
-/// summary message, and optionally re-injects recently accessed file content.
+/// `CompactionResult` with `compacted = false`. Otherwise it does one of two things:
 ///
-/// Includes a circuit breaker: if `compaction_failures` reaches 3, compaction is
-/// frozen and the function returns immediately with `circuit_breaker_fired = true`.
-#[allow(clippy::too_many_arguments)]
+/// - **Trim** when `[compaction] mode = "trim"`, the circuit breaker is open,
+///   or the session has used up its summaries: archive and drop the oldest
+///   messages until the conversation is at or under the trim target (3/4 of
+///   the budget), keeping at least the last two. No model call.
+/// - **Summary** otherwise: summarize the newest older messages that fit the
+///   summary input cap (older ones are archived and dropped unread), keep the
+///   most recent ones, re-inject the active plan and recently accessed files,
+///   then trim the oldest kept messages down to the trim target, so the next
+///   turn does not compact again. A failed summary trims instead.
+///
+/// No cut leaves the kept part opening on a tool result whose call was
+/// dropped.
+///
+/// The pass updates the session's `compaction_count` and
+/// `compaction_failures` in `metrics` itself, before it awaits the model, so
+/// a pass cut short at the await still counts against the summary cap and
+/// the circuit breaker. The conversation and the archives are touched only
+/// after the reply is in. The breaker opens once `compaction_failures`
+/// reaches 3; the pass then trims and returns with
+/// `circuit_breaker_fired = true`.
 pub async fn compact_if_needed(
     conversation: &mut Vec<Message>,
-    provider: &dyn LmProvider,
-    context_budget: usize,
-    max_tokens: u32,
-    root_dir: &Path,
-    pulse_name: &str,
-    channel: &str,
-    session_key: Option<&str>,
-    compaction_failures: u32,
-    recently_accessed_files: &[RecentFile],
-    active_plan: Option<&str>,
-    hidden_calls: &HiddenCalls,
-) -> CompactionResult {
-    compact_with_params(
-        conversation,
-        CompactionParams {
-            provider,
-            context_budget,
-            max_tokens,
-            root_dir,
-            pulse_name,
-            channel,
-            session_key,
-            compaction_failures,
-            recently_accessed_files,
-            active_plan,
-            hidden_calls,
-        },
-    )
-    .await
-}
-
-/// Inner implementation taking bundled parameters.
-async fn compact_with_params(
-    conversation: &mut Vec<Message>,
+    metrics: &mut CompactionMetrics,
     params: CompactionParams<'_>,
 ) -> CompactionResult {
-    let mut compaction_failures = params.compaction_failures;
     let budget = if params.context_budget > 0 {
         params.context_budget
     } else {
@@ -286,34 +289,34 @@ async fn compact_with_params(
         return CompactionResult::default();
     }
 
-    // Circuit breaker: if too many consecutive failures, freeze compaction
-    if compaction_failures >= COMPACTION_CIRCUIT_BREAKER_THRESHOLD {
+    let may_summarize = params.policy.may_summarize(metrics.compaction_count);
+    metrics.compaction_count += 1;
+
+    // Circuit breaker: if too many consecutive failures, freeze summaries
+    if metrics.compaction_failures >= COMPACTION_CIRCUIT_BREAKER_THRESHOLD {
         tracing::error!(
             "[auto-compact] circuit breaker OPEN: {} consecutive failures. \
-             Compaction frozen for session {}. Falling back to aggressive micro-compact.",
-            compaction_failures,
+             Compaction frozen for session {}. Falling back to micro-compact and trim.",
+            metrics.compaction_failures,
             params.session_key.unwrap_or("unknown"),
         );
-
-        // Aggressive fallback: run micro_compact and do a simple trim
         let _ = micro_compact(conversation);
-
-        let keep_count = KEEP_RECENT.min(conversation.len());
-        let drain_count = conversation.len().saturating_sub(keep_count);
-        if drain_count > 0 {
-            conversation.drain(..drain_count);
-        }
-
-        let tokens_after = estimate_conversation_tokens(conversation);
         return CompactionResult {
-            compacted: true,
-            tokens_before: total_tokens,
-            tokens_after,
-            messages_summarized: drain_count,
             circuit_breaker_fired: true,
-            files_reinjected: 0,
-            compaction_failures,
+            ..trim_to_target(conversation, &params, budget, total_tokens)
         };
+    }
+
+    if !may_summarize {
+        tracing::info!(
+            "[auto-compact] trimming without a model call: ~{} tokens (budget {}), {} messages, \
+             compaction {} this session",
+            total_tokens,
+            budget,
+            conversation.len(),
+            metrics.compaction_count,
+        );
+        return trim_to_target(conversation, &params, budget, total_tokens);
     }
 
     tracing::info!(
@@ -322,53 +325,47 @@ async fn compact_with_params(
         budget,
         conversation.len()
     );
+    summarize(conversation, metrics, &params, budget, total_tokens).await
+}
 
-    // Split: older messages to summarize, recent messages to keep
-    let keep_count = KEEP_RECENT.min(conversation.len());
-    let split_at = conversation.len() - keep_count;
-
-    if split_at < 2 {
-        // Not enough old messages to summarize — just trim
-        let drain_count = conversation.len().saturating_sub(keep_count);
-        conversation.drain(..drain_count);
-        let tokens_after = estimate_conversation_tokens(conversation);
-        return CompactionResult {
-            compacted: true,
-            tokens_before: total_tokens,
-            tokens_after,
-            messages_summarized: drain_count,
-            circuit_breaker_fired: false,
-            files_reinjected: 0,
-            compaction_failures,
-        };
+/// Summary mode: one model call over the newest older messages that fit the
+/// input cap, re-injection, then a trim of the oldest kept messages down to
+/// the trim target.
+async fn summarize(
+    conversation: &mut Vec<Message>,
+    metrics: &mut CompactionMetrics,
+    params: &CompactionParams<'_>,
+    budget: usize,
+    total_tokens: usize,
+) -> CompactionResult {
+    // Split: older messages to summarize, recent messages to keep. The kept
+    // window never opens on a tool result whose call would be summarized away.
+    let split_at = pair_safe_cut(
+        conversation,
+        conversation.len().saturating_sub(KEEP_RECENT),
+        0,
+        conversation.len().saturating_sub(MIN_KEPT_MESSAGES),
+    );
+    let summarized = newest_that_fit(
+        &conversation[..split_at],
+        params.policy.max_summary_input_tokens,
+    );
+    if split_at < 2 || summarized == 0 {
+        // Nothing worth a call within the input cap — trim instead
+        return trim_to_target(conversation, params, budget, total_tokens);
     }
+    let summarize_from = split_at - summarized;
 
-    let old_messages = &conversation[..split_at];
+    let summary_messages = vec![system_text(build_structured_summary_prompt(
+        &conversation[summarize_from..split_at],
+    ))];
 
-    // Archive the messages about to be compacted
-    let meta = crate::session::ArchiveMeta {
-        trigger: "compaction".to_string(),
-        channel: params.channel.to_string(),
-        pulse_name: params.pulse_name.to_string(),
-        session_key: params.session_key.map(|s| s.to_string()),
-    };
-    if let Err(e) = crate::session::archive_conversation(params.root_dir, old_messages, &meta) {
-        tracing::warn!("Failed to archive compacted messages: {}", e);
-    }
-
-    // Build structured summarization prompt
-    let summary_input = build_structured_summary_prompt(old_messages);
-
-    let summary_messages = vec![Message {
-        role: Role::User,
-        content: MessageContent::Text(summary_input),
-        source: Some(MessageSource::System),
-    }];
-
-    // Use the same provider to generate the structured summary. The invoke
-    // is a hidden call whether or not it succeeds.
+    // The call counts as a failure until it succeeds, so a pass cut short at
+    // the await (a client that hung up) still counts toward the breaker. The
+    // invoke is a hidden call whether or not it succeeds.
+    metrics.compaction_failures += 1;
     params.hidden_calls.record(HiddenKind::Compaction, 1);
-    let summary_text = match params
+    let reply = params
         .provider
         .invoke(
             STRUCTURED_SUMMARY_SYSTEM_PROMPT,
@@ -376,110 +373,51 @@ async fn compact_with_params(
             params.max_tokens.min(2048),
             None,
         )
-        .await
-    {
-        Ok(result) => {
-            // Success — reset failure counter
-            compaction_failures = 0;
-            result.text()
-        }
+        .await;
+    let summary_text = match reply {
+        Ok(result) => result.text(),
         Err(e) => {
-            compaction_failures += 1;
             tracing::warn!(
-                "[auto-compact] summarization failed ({} consecutive): {}. Falling back to simple trim.",
-                compaction_failures,
+                "[auto-compact] summarization failed ({} consecutive): {}. Falling back to trim.",
+                metrics.compaction_failures,
                 e
             );
-            // Fall back to simple trim
-            conversation.drain(..split_at);
-            let tokens_after = estimate_conversation_tokens(conversation);
-            return CompactionResult {
-                compacted: true,
-                tokens_before: total_tokens,
-                tokens_after,
-                messages_summarized: split_at,
-                circuit_breaker_fired: false,
-                files_reinjected: 0,
-                compaction_failures,
-            };
+            return trim_to_target(conversation, params, budget, total_tokens);
         }
     };
+    metrics.compaction_failures = 0;
 
-    // Replace old messages with the structured summary
-    conversation.drain(..split_at);
-    conversation.insert(
-        0,
-        Message {
-            role: Role::User,
-            content: MessageContent::Text(format!(
-                "[Structured context summary of earlier conversation]\n\n{}",
-                summary_text
-            )),
-            source: Some(MessageSource::System),
-        },
+    // Replace old messages with the structured summary. Everything before
+    // the recent window goes: the part too old for the input cap unread,
+    // the rest as the summary.
+    let mut dropped: Vec<Message> = conversation.drain(..split_at).collect();
+    conversation.insert(0, summary_message(&summary_text));
+
+    // [0: summary, plan (maybe), files (maybe), ...recent window]
+    let plan_injected = inject_plan(conversation, params.active_plan, budget);
+    let files_at = 1 + usize::from(plan_injected);
+    let files_reinjected = inject_files(
+        conversation,
+        files_at,
+        params.recently_accessed_files,
+        budget,
     );
+    let head = files_at + usize::from(files_reinjected > 0);
 
-    // Re-inject active plan after the summary (before files and recent window).
-    // The plan is the highest-priority re-injection — the pulse must know what
-    // it's supposed to be doing after compaction.
-    if let Some(plan) = params.active_plan {
-        let plan_msg = format!(
-            "[Active plan — re-injected after compaction]\n\n{}\n\n[End active plan]",
-            plan
-        );
-        let plan_tokens = plan_msg.len() / CHARS_PER_TOKEN;
-        let current_tokens = estimate_conversation_tokens(conversation);
-        if current_tokens + plan_tokens < budget {
-            conversation.insert(
-                1, // After summary, before everything else
-                Message {
-                    role: Role::User,
-                    content: MessageContent::Text(plan_msg),
-                    source: Some(MessageSource::System),
-                },
-            );
-        }
-    }
-
-    // Re-inject recently accessed files after the summary and plan.
-    // Insert position depends on how many re-injection messages already exist:
-    // [0: summary, 1: plan (maybe), ...files, ...recent window]
-    let file_insert_pos = if params.active_plan.is_some() { 2 } else { 1 };
-    let files_reinjected =
-        if let Some(file_content) = build_file_reinjection(params.recently_accessed_files) {
-            let file_tokens = file_content.len() / CHARS_PER_TOKEN;
-            // Only re-inject if it won't blow the budget
-            let current_tokens = estimate_conversation_tokens(conversation);
-            if current_tokens + file_tokens < budget {
-                conversation.insert(
-                    file_insert_pos.min(conversation.len()), // After summary+plan, before recent window
-                    Message {
-                        role: Role::User,
-                        content: MessageContent::Text(file_content),
-                        source: Some(MessageSource::System),
-                    },
-                );
-                params
-                    .recently_accessed_files
-                    .len()
-                    .min(MAX_REINJECTION_FILES)
-            } else {
-                tracing::info!(
-                    "[auto-compact] skipping file re-injection: would exceed budget ({} + {} > {})",
-                    current_tokens,
-                    file_tokens,
-                    budget
-                );
-                0
-            }
-        } else {
-            0
-        };
+    // A summary that leaves the conversation near the budget would compact
+    // again within a turn or two: trim the oldest kept messages now.
+    let cut = trim_cut(conversation, head, trim_target(budget));
+    dropped.extend(conversation.drain(head..cut));
+    let post_trimmed = cut - head;
+    archive_dropped(&dropped, params);
 
     let tokens_after = estimate_conversation_tokens(conversation);
     tracing::info!(
-        "[auto-compact] compacted {} messages into structured summary. ~{} → ~{} tokens, {} files re-injected",
+        "[auto-compact] compacted {} messages into structured summary ({} unread for the input cap), \
+         post-trimmed {}. ~{} → ~{} tokens, {} files re-injected",
         split_at,
+        summarize_from,
+        post_trimmed,
         total_tokens,
         tokens_after,
         files_reinjected,
@@ -492,7 +430,164 @@ async fn compact_with_params(
         messages_summarized: split_at,
         circuit_breaker_fired: false,
         files_reinjected,
-        compaction_failures,
+    }
+}
+
+/// Re-inject the active plan right after the summary when it fits the
+/// budget. The plan is the highest-priority re-injection — the pulse must
+/// know what it's supposed to be doing after compaction. Returns whether it
+/// went in.
+fn inject_plan(conversation: &mut Vec<Message>, plan: Option<&str>, budget: usize) -> bool {
+    let Some(plan) = plan else {
+        return false;
+    };
+    let plan_msg = format!(
+        "[Active plan — re-injected after compaction]\n\n{}\n\n[End active plan]",
+        plan
+    );
+    let plan_tokens = plan_msg.len() / CHARS_PER_TOKEN;
+    if estimate_conversation_tokens(conversation) + plan_tokens >= budget {
+        return false;
+    }
+    conversation.insert(1, system_text(plan_msg));
+    true
+}
+
+/// Re-inject recently accessed files at `at` when they fit the budget.
+/// Returns how many files went in.
+fn inject_files(
+    conversation: &mut Vec<Message>,
+    at: usize,
+    recently_accessed_files: &[RecentFile],
+    budget: usize,
+) -> usize {
+    let Some(file_content) = build_file_reinjection(recently_accessed_files) else {
+        return 0;
+    };
+    let file_tokens = file_content.len() / CHARS_PER_TOKEN;
+    // Only re-inject if it won't blow the budget
+    let current_tokens = estimate_conversation_tokens(conversation);
+    if current_tokens + file_tokens >= budget {
+        tracing::info!(
+            "[auto-compact] skipping file re-injection: would exceed budget ({} + {} > {})",
+            current_tokens,
+            file_tokens,
+            budget
+        );
+        return 0;
+    }
+    conversation.insert(at.min(conversation.len()), system_text(file_content));
+    recently_accessed_files.len().min(MAX_REINJECTION_FILES)
+}
+
+/// Archive and drop the oldest messages until the conversation is at or
+/// under the trim target, keeping at least the last `MIN_KEPT_MESSAGES`. No
+/// model call.
+fn trim_to_target(
+    conversation: &mut Vec<Message>,
+    params: &CompactionParams<'_>,
+    budget: usize,
+    tokens_before: usize,
+) -> CompactionResult {
+    let dropped = trim_cut(conversation, 0, trim_target(budget));
+    archive_dropped(&conversation[..dropped], params);
+    conversation.drain(..dropped);
+    let tokens_after = estimate_conversation_tokens(conversation);
+    tracing::info!(
+        "[auto-compact] trimmed {} messages. ~{} → ~{} tokens",
+        dropped,
+        tokens_before,
+        tokens_after,
+    );
+    CompactionResult {
+        compacted: true,
+        tokens_before,
+        tokens_after,
+        messages_summarized: dropped,
+        circuit_breaker_fired: false,
+        files_reinjected: 0,
+    }
+}
+
+/// What a trim drops to: `TRIM_TARGET_NUM / TRIM_TARGET_DEN` of the budget.
+fn trim_target(budget: usize) -> usize {
+    budget / TRIM_TARGET_DEN * TRIM_TARGET_NUM
+}
+
+/// The first index to keep when the oldest messages from `start` on go
+/// until the conversation is at or under `target`, at least
+/// `MIN_KEPT_MESSAGES` stay, and the kept part does not open on a tool
+/// result. Messages before `start` stay; `start` means nothing goes.
+fn trim_cut(conversation: &[Message], start: usize, target: usize) -> usize {
+    let start = start.min(conversation.len());
+    let last = conversation
+        .len()
+        .saturating_sub(MIN_KEPT_MESSAGES)
+        .max(start);
+    let mut tokens = estimate_conversation_tokens(conversation);
+    let mut cut = start;
+    while tokens > target && cut < last {
+        tokens -= estimate_message_tokens(&conversation[cut]);
+        cut += 1;
+    }
+    if cut == start {
+        return start;
+    }
+    pair_safe_cut(conversation, cut, start, last)
+}
+
+/// `cut` moved forward (no further than `last`), or else back (no further
+/// than `floor`), to the nearest message that carries no tool result, so
+/// the part kept from there never holds a result whose tool call is gone.
+/// `floor` when there is none: nothing goes.
+fn pair_safe_cut(conversation: &[Message], cut: usize, floor: usize, last: usize) -> usize {
+    (cut..=last)
+        .chain((floor..cut).rev())
+        .find(|&at| at == floor || !has_tool_result(&conversation[at]))
+        .unwrap_or(floor)
+}
+
+/// Whether `msg` is, or contains, a tool result.
+fn has_tool_result(msg: &Message) -> bool {
+    match &msg.content {
+        MessageContent::Text(_) => false,
+        MessageContent::Blocks(blocks) => blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. })),
+    }
+}
+
+/// Archive messages that are leaving the conversation. A failed write is
+/// logged; the messages are dropped either way.
+fn archive_dropped(messages: &[Message], params: &CompactionParams<'_>) {
+    if messages.is_empty() {
+        return;
+    }
+    let meta = crate::session::ArchiveMeta {
+        trigger: "compaction".to_string(),
+        channel: params.channel.to_string(),
+        pulse_name: params.pulse_name.to_string(),
+        session_key: params.session_key.map(|s| s.to_string()),
+    };
+    if let Err(e) = crate::session::archive_conversation(params.root_dir, messages, &meta) {
+        tracing::warn!("Failed to archive compacted messages: {}", e);
+    }
+}
+
+/// The message that stands in for the summarized older messages.
+fn summary_message(summary_text: &str) -> Message {
+    system_text(format!(
+        "[Structured context summary of earlier conversation]\n\n{}",
+        summary_text
+    ))
+}
+
+/// A system-sourced user message carrying `text`.
+fn system_text(text: String) -> Message {
+    Message {
+        role: Role::User,
+        content: MessageContent::Text(text),
+        source: Some(MessageSource::System),
     }
 }
 
@@ -564,23 +659,890 @@ mod tests {
         }
     }
 
-    async fn compact_on(conversation: &mut Vec<Message>, ledger: &HiddenCalls) -> CompactionResult {
+    async fn compact_on(
+        conversation: &mut Vec<Message>,
+        metrics: &mut CompactionMetrics,
+        ledger: &HiddenCalls,
+    ) -> CompactionResult {
         let root = tempfile::tempdir().unwrap();
+        let policy = CompactionConfig::default();
         compact_if_needed(
             conversation,
-            &Unreachable,
-            1,
-            1024,
-            root.path(),
-            "TestPulse",
-            "chat",
-            None,
-            0,
-            &[],
-            None,
-            ledger,
+            metrics,
+            params(&Unreachable, root.path(), ledger, &policy, 1),
         )
         .await
+    }
+
+    /// A pass over `budget` with no plan or files.
+    fn params<'a>(
+        provider: &'a dyn LmProvider,
+        root_dir: &'a Path,
+        hidden_calls: &'a HiddenCalls,
+        policy: &'a CompactionConfig,
+        context_budget: usize,
+    ) -> CompactionParams<'a> {
+        CompactionParams {
+            provider,
+            context_budget,
+            max_tokens: 1024,
+            root_dir,
+            pulse_name: "TestPulse",
+            channel: "chat",
+            session_key: None,
+            recently_accessed_files: &[],
+            active_plan: None,
+            hidden_calls,
+            policy,
+        }
+    }
+
+    /// Answers every invoke with a short summary and keeps the request text
+    /// it was sent, so a test can count calls and see the summary input.
+    #[derive(Default)]
+    struct Summarizer {
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Summarizer {
+        fn calls(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn request(&self, n: usize) -> String {
+            self.requests.lock().unwrap()[n].clone()
+        }
+    }
+
+    impl LmProvider for Summarizer {
+        fn invoke(
+            &self,
+            _system_prompt: &str,
+            messages: &[Message],
+            _max_tokens: u32,
+            _tools: Option<&[serde_json::Value]>,
+        ) -> pulse_system_types::llm::LlmResult<'_> {
+            let request = messages
+                .iter()
+                .map(message_to_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(pulse_system_types::llm::LlmResponse {
+                    content: vec![ContentBlock::Text {
+                        text: "summary".to_string(),
+                    }],
+                    stop_reason: pulse_system_types::llm::StopReason::EndTurn,
+                    model: "summarizer".to_string(),
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                })
+            })
+        }
+
+        fn name(&self) -> &str {
+            "summarizer"
+        }
+    }
+
+    /// `count` user messages `"{prefix} 00"`, `"{prefix} 01"`, ...
+    fn numbered(prefix: &str, count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|i| text_msg(Role::User, &format!("{prefix} {i:02}"), None))
+            .collect()
+    }
+
+    fn texts(conversation: &[Message]) -> Vec<String> {
+        conversation.iter().map(message_to_text).collect()
+    }
+
+    /// Every archive the pass wrote under `root`, as one string.
+    fn archived(root: &Path) -> String {
+        let dir = crate::session::conversations_dir(root);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return String::new();
+        };
+        entries
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn trim_policy() -> CompactionConfig {
+        toml::from_str("mode = \"trim\"\n").unwrap()
+    }
+
+    #[tokio::test]
+    async fn trim_mode_reaches_budget_without_provider_call() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = trim_policy();
+        let mut conversation = numbered("message", 40);
+        let budget = 200;
+        assert!(estimate_conversation_tokens(&conversation) > budget);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert!(!result.circuit_breaker_fired);
+        assert!(estimate_conversation_tokens(&conversation) <= budget);
+        assert_eq!(
+            result.tokens_after,
+            estimate_conversation_tokens(&conversation)
+        );
+        assert_eq!(result.messages_summarized, 40 - conversation.len());
+        assert_eq!(texts(&conversation).last().unwrap(), "message 39");
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+        let archive = archived(root.path());
+        assert!(
+            archive.contains("message 00"),
+            "the dropped part is archived"
+        );
+        assert!(!archive.contains("message 39"), "the kept part is not");
+    }
+
+    #[tokio::test]
+    async fn trim_keeps_at_least_two_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = trim_policy();
+        let mut conversation = numbered("message", 40);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 1),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(texts(&conversation), ["message 38", "message 39"]);
+        assert!(
+            result.tokens_after > 1,
+            "two messages still exceed the budget"
+        );
+        assert_eq!(provider.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn summary_cap_falls_back_to_trim() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig {
+            max_summaries_per_session: 1,
+            ..CompactionConfig::default()
+        };
+        let budget = 500;
+        let mut conversation = numbered("first", 40);
+
+        let first = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+        assert!(first.compacted);
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(ledger.take().compaction, 1);
+
+        // The pass counted itself on the session; it overflows again.
+        assert_eq!(metrics.compaction_count, 1);
+        conversation.extend(numbered("second", 40));
+        let second = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(second.compacted);
+        assert_eq!(provider.calls(), 1, "the capped overflow makes no call");
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+        assert!(estimate_conversation_tokens(&conversation) <= budget);
+        assert_eq!(texts(&conversation).last().unwrap(), "second 39");
+    }
+
+    #[tokio::test]
+    async fn input_cap_keeps_the_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        // Each older message renders as "User: older NN" plus a newline: 15
+        // chars. 15 tokens are 60 chars, so the newest four fit.
+        let policy = CompactionConfig {
+            max_summary_input_tokens: 15,
+            ..CompactionConfig::default()
+        };
+        let mut conversation = numbered("older", KEEP_RECENT);
+        conversation.extend(numbered("recent", KEEP_RECENT));
+
+        // The summary and the recent window (~475 tokens) fit the trim
+        // target of a 640 budget, so no post-trim shortens the kept window.
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 640),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(provider.calls(), 1);
+        let request = provider.request(0);
+        for kept in ["older 16", "older 17", "older 18", "older 19"] {
+            assert!(request.contains(kept), "{kept} is summarised: {request}");
+        }
+        for unread in ["older 00", "older 15"] {
+            assert!(!request.contains(unread), "{unread} is not: {request}");
+        }
+        assert!(
+            archived(root.path()).contains("older 00"),
+            "an unread message is still archived"
+        );
+        let after = texts(&conversation);
+        assert!(after[0].starts_with("[Structured context summary"));
+        assert!(after.iter().all(|text| !text.starts_with("older")));
+        assert_eq!(after.len(), 1 + KEEP_RECENT);
+    }
+
+    #[tokio::test]
+    async fn no_input_cap_summarises_every_older_message() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig {
+            max_summary_input_tokens: 0,
+            ..CompactionConfig::default()
+        };
+        let mut conversation = numbered("older", KEEP_RECENT);
+        conversation.extend(numbered("recent", KEEP_RECENT));
+
+        compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 500),
+        )
+        .await;
+
+        let request = provider.request(0);
+        assert!(request.contains("older 00"), "{request}");
+        assert!(request.contains("older 19"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn nothing_within_the_input_cap_trims_without_a_call() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig {
+            max_summary_input_tokens: 1,
+            ..CompactionConfig::default()
+        };
+        let mut conversation = numbered("message", 40);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 200),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(ledger.take().compaction, 0);
+        assert!(estimate_conversation_tokens(&conversation) <= 200);
+    }
+
+    #[tokio::test]
+    async fn post_trim_prevents_compaction_next_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let budget = 10_000;
+        let mut conversation = numbered("older", KEEP_RECENT);
+        conversation.extend((0..KEEP_RECENT).map(|i| {
+            text_msg(
+                Role::Assistant,
+                &format!("recent {i:02} {}", "x".repeat(4000)),
+                None,
+            )
+        }));
+        let window: usize = conversation[KEEP_RECENT..]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum();
+        assert!(window > budget, "the kept window alone is over budget");
+
+        let first = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(first.compacted);
+        assert_eq!(provider.calls(), 1);
+        assert!(estimate_conversation_tokens(&conversation) <= budget);
+        assert!(conversation.len() > 1 + MIN_KEPT_MESSAGES);
+        let after = texts(&conversation);
+        assert!(after[0].starts_with("[Structured context summary"));
+        assert!(after.last().unwrap().starts_with("recent 19"));
+        assert!(
+            archived(root.path()).contains("recent 00"),
+            "a post-trimmed message is archived"
+        );
+
+        // Small turns bring the session back to the message trigger while
+        // it stays within the budget the post-trim left room for.
+        while conversation.len() < MIN_MESSAGES_FOR_COMPACTION {
+            conversation.push(text_msg(Role::User, "ok", None));
+        }
+        assert!(estimate_conversation_tokens(&conversation) <= budget);
+        let next = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(!next.compacted);
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(ledger.take().compaction, 1);
+    }
+
+    #[tokio::test]
+    async fn post_trim_keeps_two_messages_after_the_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let mut conversation = numbered("message", 40);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 1),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(provider.calls(), 1);
+        let after = texts(&conversation);
+        assert_eq!(after.len(), 1 + MIN_KEPT_MESSAGES);
+        assert_eq!(after[1..], ["message 38", "message 39"]);
+    }
+
+    #[tokio::test]
+    async fn an_open_breaker_trims_without_a_call() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let mut conversation = numbered("message", 40);
+        metrics.compaction_failures = COMPACTION_CIRCUIT_BREAKER_THRESHOLD;
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 200),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert!(result.circuit_breaker_fired);
+        assert_eq!(
+            metrics.compaction_failures,
+            COMPACTION_CIRCUIT_BREAKER_THRESHOLD
+        );
+        assert_eq!(metrics.compaction_count, 1);
+        assert!(estimate_conversation_tokens(&conversation) <= 200);
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_calls_count_one_per_summary_and_none_per_trim() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let summary = CompactionConfig::default();
+        let trim = trim_policy();
+
+        let mut conversation = numbered("message", 40);
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &summary, 200),
+        )
+        .await;
+        assert!(result.compacted);
+        assert_eq!(metrics.compaction_failures, 0);
+        let counts = ledger.take();
+        assert_eq!(counts.compaction, 1);
+        assert_eq!(counts.total, 1);
+
+        let mut conversation = numbered("message", 40);
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &trim, 200),
+        )
+        .await;
+        assert!(result.compacted);
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+        assert_eq!(provider.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_does_not_fit_leaves_files_right_after_the_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let plan = "p".repeat(4000);
+        let files = [RecentFile {
+            path: "/src/lib.rs".to_string(),
+            snippet: "pub fn lib() {}".to_string(),
+            accessed_at: chrono::Utc::now(),
+        }];
+        let mut conversation = numbered("message", 40);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            CompactionParams {
+                active_plan: Some(&plan),
+                recently_accessed_files: &files,
+                ..params(&provider, root.path(), &ledger, &policy, 800)
+            },
+        )
+        .await;
+
+        assert_eq!(result.files_reinjected, 1);
+        let after = texts(&conversation);
+        assert!(after[0].starts_with("[Structured context summary"));
+        assert!(
+            after[1].starts_with("[Recently accessed files"),
+            "{after:?}"
+        );
+        assert!(after.iter().all(|text| !text.starts_with("[Active plan")));
+        assert_eq!(after.last().unwrap(), "message 39");
+    }
+
+    fn tool_use(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "file_read".to_string(),
+                input: serde_json::json!({"path": "src/main.rs"}),
+            }]),
+            source: Some(MessageSource::Assistant),
+        }
+    }
+
+    fn tool_result(id: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_string(),
+                content: format!("result {id}"),
+                is_error: None,
+            }]),
+            source: Some(MessageSource::ToolResult {
+                tool_use_id: id.to_string(),
+            }),
+        }
+    }
+
+    /// `rounds` rounds of question, tool call, tool result, answer: the
+    /// results sit at 2, 6, 10, ...
+    fn tool_rounds(rounds: usize, filler: &str) -> Vec<Message> {
+        (0..rounds)
+            .flat_map(|i| {
+                [
+                    text_msg(Role::User, &format!("question {i:02}{filler}"), None),
+                    tool_use(&format!("t{i:02}")),
+                    tool_result(&format!("t{i:02}")),
+                    text_msg(Role::Assistant, &format!("answer {i:02}{filler}"), None),
+                ]
+            })
+            .collect()
+    }
+
+    /// Every tool result in `kept` answers a tool call also in `kept`.
+    fn assert_no_orphan_results(kept: &[Message]) {
+        let mut calls = std::collections::HashSet::new();
+        for msg in kept {
+            let MessageContent::Blocks(blocks) = &msg.content else {
+                continue;
+            };
+            for block in blocks {
+                match block {
+                    ContentBlock::ToolUse { id, .. } => {
+                        calls.insert(id.clone());
+                    }
+                    ContentBlock::ToolResult { tool_use_id, .. } => {
+                        assert!(calls.contains(tool_use_id), "orphan {tool_use_id}");
+                    }
+                    ContentBlock::Text { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// The smallest budget whose trim target is at least `target`.
+    fn budget_for_target(target: usize) -> usize {
+        (target..).find(|&b| trim_target(b) >= target).unwrap()
+    }
+
+    /// Where a cut from `start` would land if it ignored tool pairs.
+    fn naive_cut(conversation: &[Message], start: usize, target: usize) -> usize {
+        let head = estimate_conversation_tokens(&conversation[..start]);
+        (start..conversation.len())
+            .find(|&at| head + estimate_conversation_tokens(&conversation[at..]) <= target)
+            .unwrap()
+    }
+
+    /// How many conversation archives were written under `root`.
+    fn archive_count(root: &Path) -> usize {
+        std::fs::read_dir(crate::session::conversations_dir(root)).map_or(0, |entries| {
+            entries
+                .filter(|entry| entry.as_ref().unwrap().file_name() != "INDEX.md")
+                .count()
+        })
+    }
+
+    #[tokio::test]
+    async fn trim_never_cuts_between_a_tool_call_and_its_result() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = trim_policy();
+        let mut conversation = tool_rounds(10, "");
+        // A cut that ignored tool pairs would keep from the result at 22 on.
+        let budget = budget_for_target(estimate_conversation_tokens(&conversation[22..]));
+        assert_eq!(naive_cut(&conversation, 0, trim_target(budget)), 22);
+        assert!(has_tool_result(&conversation[22]));
+        let expected = texts(&conversation[23..]);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(texts(&conversation), expected, "the cut moved past it");
+        assert_no_orphan_results(&conversation);
+    }
+
+    #[tokio::test]
+    async fn post_trim_never_cuts_between_a_tool_call_and_its_result() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let mut conversation = numbered("older", KEEP_RECENT);
+        conversation.extend(tool_rounds(5, &" pad".repeat(100)));
+        // After the summary: [summary, window...], the window's result at 6
+        // now at 7. A post-trim that ignored tool pairs would keep from it.
+        let mut after_summary = vec![summary_message("summary")];
+        after_summary.extend_from_slice(&conversation[KEEP_RECENT..]);
+        let budget = budget_for_target(
+            estimate_message_tokens(&after_summary[0])
+                + estimate_conversation_tokens(&after_summary[7..]),
+        );
+        assert_eq!(naive_cut(&after_summary, 1, trim_target(budget)), 7);
+        assert!(has_tool_result(&after_summary[7]));
+        assert!(estimate_conversation_tokens(&conversation) > budget);
+        let expected = texts(&after_summary[8..]);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(provider.calls(), 1);
+        let after = texts(&conversation);
+        assert!(after[0].starts_with("[Structured context summary"));
+        assert_eq!(after[1..], expected[..], "the post-trim moved past it");
+        assert_no_orphan_results(&conversation);
+    }
+
+    #[tokio::test]
+    async fn the_summary_split_never_opens_on_a_tool_result() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let mut conversation = tool_rounds(10, "");
+        conversation.extend(numbered("tail", 2));
+        let split = conversation.len() - KEEP_RECENT;
+        assert!(has_tool_result(&conversation[split]), "the plain split");
+        let expected = texts(&conversation[split + 1..]);
+        let budget = 700;
+        assert!(estimate_conversation_tokens(&conversation) > budget);
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert!(
+            provider.request(0).contains("result t05"),
+            "the result went into the summary with its call"
+        );
+        let after = texts(&conversation);
+        assert!(after[0].starts_with("[Structured context summary"));
+        assert_eq!(after[1..], expected[..]);
+        assert_no_orphan_results(&conversation);
+    }
+
+    #[tokio::test]
+    async fn trim_steps_back_to_keep_a_tool_pair_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = trim_policy();
+        let mut conversation = numbered("message", 38);
+        conversation.extend([
+            tool_use("t99"),
+            tool_result("t99"),
+            text_msg(Role::Assistant, "done", None),
+        ]);
+
+        // The last two alone would open on the result: keep the call too.
+        compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 1),
+        )
+        .await;
+
+        assert_eq!(texts(&conversation), ["file_read", "result t99", "done"]);
+        assert_no_orphan_results(&conversation);
+    }
+
+    #[tokio::test]
+    async fn a_trim_leaves_room_for_the_next_turns() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = trim_policy();
+        let budget = 150_000;
+        let turn = |i: usize| {
+            let role = if i.is_multiple_of(2) {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            text_msg(role, &format!("turn {i:03} {}", "x".repeat(4000)), None)
+        };
+        let mut conversation: Vec<Message> = (0..150).map(turn).collect();
+        assert!(estimate_conversation_tokens(&conversation) > budget);
+
+        let first = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+        assert!(first.compacted);
+        assert!(estimate_conversation_tokens(&conversation) <= trim_target(budget));
+        assert_eq!(archive_count(root.path()), 1);
+
+        conversation.extend([turn(150), turn(151)]);
+        let second = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(!second.compacted, "the next turn fits under the budget");
+        assert_eq!(metrics.compaction_count, 1);
+        assert_eq!(archive_count(root.path()), 1);
+    }
+
+    /// Never answers: its invoke stays pending until the pass is dropped.
+    struct Silent;
+
+    impl LmProvider for Silent {
+        fn invoke(
+            &self,
+            _system_prompt: &str,
+            _messages: &[Message],
+            _max_tokens: u32,
+            _tools: Option<&[serde_json::Value]>,
+        ) -> pulse_system_types::llm::LlmResult<'_> {
+            Box::pin(std::future::pending())
+        }
+
+        fn name(&self) -> &str {
+            "silent"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_summary_still_counts_and_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig {
+            max_summaries_per_session: 1,
+            ..CompactionConfig::default()
+        };
+        let mut conversation = numbered("message", 40);
+        let before = texts(&conversation);
+
+        // A client that hangs up drops the turn at the summary call.
+        let cut_short = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            compact_if_needed(
+                &mut conversation,
+                &mut metrics,
+                params(&Silent, root.path(), &ledger, &policy, 200),
+            ),
+        )
+        .await;
+
+        assert!(cut_short.is_err(), "the summary call never returned");
+        assert_eq!(metrics.compaction_count, 1);
+        assert_eq!(metrics.compaction_failures, 1);
+        assert_eq!(texts(&conversation), before, "the trunk is untouched");
+        assert_eq!(archive_count(root.path()), 0);
+        assert_eq!(ledger.take().compaction, 1);
+
+        // The next turn finds the cap used: it trims and makes no call.
+        let provider = Summarizer::default();
+        let next = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&provider, root.path(), &ledger, &policy, 200),
+        )
+        .await;
+        assert!(next.compacted);
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(
+            ledger.take(),
+            crate::hidden_calls::HiddenCallCounts::default()
+        );
+        assert_eq!(archive_count(root.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_trims_to_the_target() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let mut metrics = CompactionMetrics::default();
+        let policy = CompactionConfig::default();
+        let budget = 1_000;
+        let mut conversation = numbered("older", KEEP_RECENT);
+        conversation.extend((0..KEEP_RECENT).map(|i| {
+            text_msg(
+                Role::Assistant,
+                &format!("recent {i:02} {}", "x".repeat(400)),
+                None,
+            )
+        }));
+        let window = estimate_conversation_tokens(&conversation[KEEP_RECENT..]);
+        assert!(window > budget, "keeping the last 20 stays over budget");
+
+        let result = compact_if_needed(
+            &mut conversation,
+            &mut metrics,
+            params(&Unreachable, root.path(), &ledger, &policy, budget),
+        )
+        .await;
+
+        assert!(result.compacted);
+        assert_eq!(metrics.compaction_failures, 1);
+        assert_eq!(metrics.compaction_count, 1);
+        assert_eq!(ledger.take().compaction, 1);
+        assert!(estimate_conversation_tokens(&conversation) <= trim_target(budget));
+        assert!(texts(&conversation)
+            .last()
+            .unwrap()
+            .starts_with("recent 19"));
+        assert_eq!(archive_count(root.path()), 1, "one archive of the drop");
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_does_not_compact_leaves_the_session_counters() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = HiddenCalls::default();
+        let provider = Summarizer::default();
+        let mut metrics = CompactionMetrics {
+            compaction_count: 5,
+            compaction_failures: 2,
+            ..CompactionMetrics::default()
+        };
+        let policy = CompactionConfig {
+            max_summaries_per_session: 0,
+            ..CompactionConfig::default()
+        };
+
+        // Too short to compact, then long enough but within the budget.
+        for (messages, budget) in [(10, 100), (40, 10_000)] {
+            let mut conversation = numbered("message", messages);
+            let result = compact_if_needed(
+                &mut conversation,
+                &mut metrics,
+                params(&provider, root.path(), &ledger, &policy, budget),
+            )
+            .await;
+            assert!(!result.compacted);
+        }
+
+        assert_eq!(metrics.compaction_count, 5);
+        assert_eq!(metrics.compaction_failures, 2, "the breaker count holds");
+        assert_eq!(provider.calls(), 0);
     }
 
     #[tokio::test]
@@ -590,9 +1552,11 @@ mod tests {
             .map(|i| text_msg(Role::User, &format!("message {i}"), None))
             .collect();
 
-        let result = compact_on(&mut conversation, &ledger).await;
+        let mut metrics = CompactionMetrics::default();
+        let result = compact_on(&mut conversation, &mut metrics, &ledger).await;
         assert!(result.compacted);
-        assert_eq!(result.compaction_failures, 1);
+        assert_eq!(metrics.compaction_failures, 1);
+        assert_eq!(metrics.compaction_count, 1);
         assert_eq!(ledger.take().compaction, 1);
     }
 
@@ -601,7 +1565,12 @@ mod tests {
         let ledger = HiddenCalls::default();
         let mut conversation = vec![text_msg(Role::User, "short", None)];
 
-        let result = compact_on(&mut conversation, &ledger).await;
+        let result = compact_on(
+            &mut conversation,
+            &mut CompactionMetrics::default(),
+            &ledger,
+        )
+        .await;
         assert!(!result.compacted);
         assert_eq!(
             ledger.take(),
@@ -618,7 +1587,6 @@ mod tests {
         assert_eq!(result.messages_summarized, 0);
         assert!(!result.circuit_breaker_fired);
         assert_eq!(result.files_reinjected, 0);
-        assert_eq!(result.compaction_failures, 0);
     }
 
     #[test]

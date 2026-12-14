@@ -1,6 +1,8 @@
+mod compaction;
 mod probe;
 pub(crate) mod validate;
 
+pub use compaction::CompactionConfig;
 pub use probe::{ProbeCadence, ProbeConfig};
 
 use std::cell::Cell;
@@ -58,6 +60,9 @@ pub struct Config {
     pub platform: PlatformConfig,
     #[serde(default)]
     pub system_prompt_budget: SystemPromptBudgetConfig,
+    /// What a session over its context budget may spend (PN-183).
+    #[serde(default)]
+    pub compaction: CompactionConfig,
     /// Growth-record probes (PN-144); off by default.
     #[serde(default)]
     pub probe: ProbeConfig,
@@ -1785,6 +1790,7 @@ pub mod test_support {
             session_health: crate::session_health::SessionHealthConfig::default(),
             platform: PlatformConfig::default(),
             system_prompt_budget: SystemPromptBudgetConfig::default(),
+            compaction: CompactionConfig::default(),
             probe: ProbeConfig::default(),
             receipts: ReceiptsConfig::default(),
             peers: HashMap::new(),

@@ -388,7 +388,6 @@ pub(super) async fn compact_context(turn: &TurnScope<'_>, data: &mut SessionData
     }
     let had_active_plan = data.compaction.active_plan.is_some();
     let result = auto_compact(turn, data).await;
-    data.compaction.compaction_failures = result.compaction_failures;
     if result.compacted {
         record_compaction(turn, data, &result, had_active_plan);
     }
@@ -407,22 +406,27 @@ fn apply_micro_compact(data: &mut SessionData) {
 
 async fn auto_compact(turn: &TurnScope<'_>, data: &mut SessionData) -> CompactionResult {
     let state = turn.state;
-    // Snapshots: the call borrows the messages mutably.
+    // Snapshots: the call borrows the messages and the compaction metrics
+    // mutably. It updates the session's compaction count and failure count
+    // itself, before it awaits the model.
     let recent_files = data.compaction.recently_accessed_files.clone();
     let active_plan = data.compaction.active_plan.clone();
     crate::context::compact_if_needed(
         &mut data.messages,
-        state.provider.as_ref(),
-        state.config.llm.context_budget,
-        state.config.llm.max_tokens,
-        &state.root_dir,
-        &state.config.pulse.name,
-        &turn.req.channel,
-        Some(&turn.session_key),
-        data.compaction.compaction_failures,
-        &recent_files,
-        active_plan.as_deref(),
-        &state.hidden_calls,
+        &mut data.compaction,
+        crate::context::CompactionParams {
+            provider: state.provider.as_ref(),
+            context_budget: state.config.llm.context_budget,
+            max_tokens: state.config.llm.max_tokens,
+            root_dir: &state.root_dir,
+            pulse_name: &state.config.pulse.name,
+            channel: &turn.req.channel,
+            session_key: Some(&turn.session_key),
+            recently_accessed_files: &recent_files,
+            active_plan: active_plan.as_deref(),
+            hidden_calls: &state.hidden_calls,
+            policy: &state.config.compaction,
+        },
     )
     .await
 }
@@ -444,12 +448,11 @@ fn record_compaction(
     report.log();
 }
 
-/// Count a compaction that happened on the session; returns the tokens it
-/// recovered.
+/// Record what a compaction recovered on the session (the pass already
+/// counted itself in `compaction_count`); returns the tokens it recovered.
 fn note_compaction(data: &mut SessionData, result: &CompactionResult) -> usize {
     let tokens_recovered = result.tokens_before.saturating_sub(result.tokens_after);
     let compaction = &mut data.compaction;
-    compaction.compaction_count += 1;
     compaction.total_tokens_recovered_compact += tokens_recovered;
     compaction.last_compaction_at = Some(Utc::now());
     compaction.estimated_tokens = crate::context::estimate_conversation_tokens(&data.messages);
@@ -1100,7 +1103,6 @@ mod tests {
             messages_summarized: 4,
             circuit_breaker_fired,
             files_reinjected: 2,
-            compaction_failures: 0,
         }
     }
 
@@ -1323,11 +1325,14 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_is_counted_on_the_session() {
+    fn a_compaction_is_recorded_on_the_session() {
         let mut data = session_data(&["summary"]);
         let recovered = note_compaction(&mut data, &compaction(false));
         assert_eq!(recovered, 600);
-        assert_eq!(data.compaction.compaction_count, 1);
+        assert_eq!(
+            data.compaction.compaction_count, 0,
+            "the pass counts itself before it awaits; recording must not count it again"
+        );
         assert_eq!(data.compaction.total_tokens_recovered_compact, 600);
         assert!(data.compaction.last_compaction_at.is_some());
         assert_eq!(
