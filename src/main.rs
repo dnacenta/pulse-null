@@ -17,6 +17,7 @@ mod graph_context;
 mod graph_extract;
 mod graph_feedback;
 mod hardening;
+mod hidden_calls;
 mod init;
 mod intake_audit;
 mod interaction;

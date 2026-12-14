@@ -35,6 +35,23 @@ burst of 10, then 2 per second.
 { "response": "I'm doing well, thanks for asking.", "model": "claude-opus-5-5", "input_tokens": 242, "output_tokens": 89 }
 ```
 
+Every response also carries `hidden_calls`:
+
+```json
+{ "hidden_calls": { "compaction": 1, "fallback": 0, "extraction_runs": 1, "extraction_tokens": 5120, "background_cli": 2, "total": 4 } }
+```
+
+`hidden_calls` counts the model calls this pulse made that no caller asked for, since its previous `POST /chat` response or stream `done`. The field is always present, and every value is an unsigned integer.
+
+- `compaction`: compaction summary invokes, failed ones included.
+- `fallback`: refusal-fallback invokes.
+- `extraction_runs`: archive extractions.
+- `extraction_tokens`: the tokens those extractions spent: measured, or estimated where the provider reported nothing.
+- `background_cli`: agent-CLI model calls spawned outside a conversation turn, such as scheduled tasks, intents and peer dialogues. A turn's own call is not one.
+- `total`: `compaction + fallback + extraction_runs + background_cli`. Tokens are not calls.
+
+The counts are the delta since the pulse's previous response, taken when this response is built. Each hidden call is reported exactly once, so the counts are exact per turn for a caller that sends one turn at a time. Concurrent callers share them: a call may appear in another caller's response. A failed turn and a turn a plugin runs in-process take nothing; their counts go to the next response. The counts live in memory: a restart resets them to zero, and whatever was counted but not yet reported is lost.
+
 ## POST /api/chat/stream
 
 The same turn as `POST /chat`, delivered as server-sent events. The request body is the same:
@@ -90,13 +107,13 @@ event: reset
 data: {"reason":"error"}
 
 event: done
-data: {"isolation":false,"model":"m","text":"Hello","tokens_in":3,"tokens_out":null,"truncated":true}
+data: {"hidden_calls":{"background_cli":0,"compaction":1,"extraction_runs":0,"extraction_tokens":0,"fallback":0,"total":1},"isolation":false,"model":"m","text":"Hello","tokens_in":3,"tokens_out":null,"truncated":true}
 
 event: error
 data: {"message":"upstream model error","status":500}
 ```
 
-`status` is `thinking` when a round starts, `responding` when text starts, and `tool` (with `name`) while a tool runs. `delta` is best-effort text. A screen stream forwards it as the provider yields it, unvalidated, and `done.text` replaces the transcript. A voice-pool stream releases guarded text clause by clause after a 250 ms first-release hold, and holds the rest of the open segment until that round's guard has kept it. A client that stops reading loses deltas; the turn does not wait. `segment` marks the end of one assistant message. `index` counts from 0 within the turn. `tool` is true when a tool call follows that message. `reset` means text already sent on this turn is void. `reason` is `fallback` when a refusal fallback replaced a draft, `guard` when the reply was cut short before any voice text was released, `budget` when held speech crossed the turn's output budget, `refusal` when speech already left and the turn was then declined, or `error` when speech already left and the turn then failed. `done` is the validated reply and the token counts. `truncated` is true when the reply was cut short. A speech client discards unspoken text when `truncated` is true even if no `reset` arrived. `error` ends a turn that was not saved; `status` is the HTTP status the blocking endpoint would have returned.
+`status` is `thinking` when a round starts, `responding` when text starts, and `tool` (with `name`) while a tool runs. `delta` is best-effort text. A screen stream forwards it as the provider yields it, unvalidated, and `done.text` replaces the transcript. A voice-pool stream releases guarded text clause by clause after a 250 ms first-release hold, and holds the rest of the open segment until that round's guard has kept it. A client that stops reading loses deltas; the turn does not wait. `segment` marks the end of one assistant message. `index` counts from 0 within the turn. `tool` is true when a tool call follows that message. `reset` means text already sent on this turn is void. `reason` is `fallback` when a refusal fallback replaced a draft, `guard` when the reply was cut short before any voice text was released, `budget` when held speech crossed the turn's output budget, `refusal` when speech already left and the turn was then declined, or `error` when speech already left and the turn then failed. `done` is the validated reply, the token counts, and `hidden_calls`, with the same fields and meaning as on `POST /chat`; a stream that ends with `error` takes nothing. `truncated` is true when the reply was cut short. A speech client discards unspoken text when `truncated` is true even if no `reset` arrived. `error` ends a turn that was not saved; `status` is the HTTP status the blocking endpoint would have returned.
 
 Ordering:
 

@@ -57,6 +57,7 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::hidden_calls::{HiddenCalls, HiddenKind};
 
 /// Archives waiting beyond the one in flight. More than this and the newest
 /// is left for a backfill rather than queued without bound.
@@ -344,6 +345,8 @@ struct Inner {
     today: Today,
     archive_timeout: Duration,
     queue: Mutex<Queue>,
+    /// Every extraction run, and what it spent, is a hidden call.
+    hidden_calls: Arc<HiddenCalls>,
 }
 
 /// Queues this pulse's freshly ingested archives for extraction and drains
@@ -357,8 +360,13 @@ impl GraphExtractor {
     /// The extractor for a pulse, or `None` when `[graph]` turns extraction
     /// off. Must be called inside the runtime the work should run on — the
     /// callers that enqueue sometimes run in a short-lived runtime of their
-    /// own, which would take a task spawned there down with it.
-    pub fn for_pulse(config: &Config, root_dir: &Path) -> Option<Self> {
+    /// own, which would take a task spawned there down with it. Its runs are
+    /// counted on the pulse's `hidden_calls`.
+    pub fn for_pulse(
+        config: &Config,
+        root_dir: &Path,
+        hidden_calls: &Arc<HiddenCalls>,
+    ) -> Option<Self> {
         let graph = &config.graph;
         if !(graph.enabled && graph.auto_ingest && graph.extract) {
             return None;
@@ -381,6 +389,7 @@ impl GraphExtractor {
             graph.extract_daily_token_budget,
             Arc::new(backend),
             tokio::runtime::Handle::current(),
+            Arc::clone(hidden_calls),
         );
         extractor.start_catch_up(&crate::session::conversations_dir(root_dir));
         Some(extractor)
@@ -391,6 +400,7 @@ impl GraphExtractor {
         daily_token_budget: u64,
         backend: Arc<dyn ExtractBackend>,
         runtime: tokio::runtime::Handle,
+        hidden_calls: Arc<HiddenCalls>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -404,6 +414,7 @@ impl GraphExtractor {
                 today: Arc::new(|| Utc::now().date_naive()),
                 archive_timeout: ARCHIVE_TIMEOUT,
                 queue: Mutex::new(Queue::default()),
+                hidden_calls,
             }),
         }
     }
@@ -600,6 +611,9 @@ impl Inner {
             Ok(ExtractOutcome::NothingPending) => 0,
             Err(err) => err.tokens_spent(),
         };
+        self.hidden_calls.record(HiddenKind::ExtractionRuns, 1);
+        self.hidden_calls
+            .record(HiddenKind::ExtractionTokens, spent);
         let spent_today = if spent > 0 {
             self.budget.charge(&self.ledger, today, spent)
         } else {
@@ -801,8 +815,13 @@ mod tests {
         backend: Arc<Scripted>,
         today: Arc<Mutex<NaiveDate>>,
     ) -> GraphExtractor {
-        let mut extractor =
-            GraphExtractor::new(root, budget, backend, tokio::runtime::Handle::current());
+        let mut extractor = GraphExtractor::new(
+            root,
+            budget,
+            backend,
+            tokio::runtime::Handle::current(),
+            Arc::default(),
+        );
         let inner = Arc::get_mut(&mut extractor.inner).unwrap();
         inner.today = Arc::new(move || *today.lock().unwrap());
         extractor
@@ -893,6 +912,27 @@ mod tests {
         // 600, then 1200 (the overrun of one archive), then refused.
         assert_eq!(backend.calls(), 2);
         assert_eq!(spent(&extractor, day(25)), 1_200);
+    }
+
+    #[tokio::test]
+    async fn every_extraction_run_and_its_spend_is_a_hidden_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![extracted(600), failed()], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 610, Arc::clone(&backend), Arc::clone(&today));
+
+        for log in 1..=3 {
+            extractor.enqueue(log);
+            settle(&extractor).await;
+        }
+
+        // An extraction, a failed one that still spent, then refused by the
+        // budget: two runs, and a refusal is no call.
+        assert_eq!(backend.calls(), 2);
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!(counts.extraction_runs, 2);
+        assert_eq!(counts.extraction_tokens, 610);
+        assert_eq!(counts.total, 2);
     }
 
     #[tokio::test]

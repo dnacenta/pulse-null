@@ -299,6 +299,7 @@ mod tests {
             ledger: Arc::new(crate::ledger::LedgerRing::new(16)),
             turns: crate::server::turns::TurnRunner::new(),
             receipts: crate::oneself::receipt::Appender::off(),
+            hidden_calls: Arc::default(),
         })
     }
 

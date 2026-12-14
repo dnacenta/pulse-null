@@ -59,9 +59,11 @@ async fn boot(
     let non_dumpable = crate::hardening::own_non_dumpable();
     let mut config = config;
     // The provider runs from inside the pulse (PN-104).
-    let provider = crate::providers::create_streaming_provider(&config, &root_dir)?;
+    let hidden_calls = Arc::new(crate::hidden_calls::HiddenCalls::default());
+    let provider = crate::providers::create_streaming_provider(&config, &root_dir, &hidden_calls)?;
     prepare_pulse_dir(&mut config, &root_dir).await?;
-    let (state, plugin_routes) = assemble_state(config, root_dir, provider, listen).await?;
+    let (state, plugin_routes) =
+        assemble_state(config, root_dir, provider, hidden_calls, listen).await?;
     let (coordinator, app) = start_services(&state, plugin_routes).await?;
     let (listener, addr) = bind_listener(&state.config).await?;
     // Write PID file so `pulse-null down` can find us
@@ -260,6 +262,7 @@ async fn assemble_state(
     config: Config,
     root_dir: PathBuf,
     provider: Box<dyn StreamingProvider>,
+    hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
     listen: crate::oneself::store::ListenEnv,
 ) -> Result<(Arc<AppState>, Router<()>), BoxError> {
     let monitors = setup::create_monitors(&config);
@@ -268,7 +271,8 @@ async fn assemble_state(
 
     let turns = turns::TurnRunner::new();
     let (plugin_manager, plugin_routes) =
-        setup::init_and_start_plugins(&config, &root_dir, &mut tools, &turns).await?;
+        setup::init_and_start_plugins(&config, &root_dir, &mut tools, &turns, &hidden_calls)
+            .await?;
     // AWARENESS.md, then the system prompt from the pulse's documents (built
     // last so it carries this boot's AWARENESS.md)
     let system_prompt =
@@ -318,9 +322,14 @@ async fn assemble_state(
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
         ledger,
-        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(&config, &root_dir),
+        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(
+            &config,
+            &root_dir,
+            &hidden_calls,
+        ),
         turns,
         receipts,
+        hidden_calls,
     });
     state.turns.bind(&state);
     Ok((state, plugin_routes))

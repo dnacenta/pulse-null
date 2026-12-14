@@ -573,6 +573,7 @@ mod tests {
             tokens_out: None,
             isolation: false,
             truncated: false,
+            hidden_calls: Default::default(),
         });
         assert_eq!(
             t.take_outbox(),

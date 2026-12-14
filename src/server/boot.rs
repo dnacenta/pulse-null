@@ -38,8 +38,10 @@ pub async fn boot_pulse(
     listen: crate::oneself::store::ListenEnv,
 ) -> Result<BootedPulse, Box<dyn std::error::Error>> {
     super::ensure_infrastructure(&root_dir);
-    let provider = crate::providers::create_streaming_provider(&config, &root_dir)?;
-    let (state, plugin_routes) = assemble_pulse_state(config, root_dir, provider, listen).await?;
+    let hidden_calls = Arc::new(crate::hidden_calls::HiddenCalls::default());
+    let provider = crate::providers::create_streaming_provider(&config, &root_dir, &hidden_calls)?;
+    let (state, plugin_routes) =
+        assemble_pulse_state(config, root_dir, provider, hidden_calls, listen).await?;
 
     // Scheduler — gated on control-plane leadership (fail-open: the pulse's
     // interactive surfaces never wait on the coordinator).
@@ -69,6 +71,7 @@ async fn assemble_pulse_state(
     config: Config,
     root_dir: PathBuf,
     provider: Box<dyn crate::streaming::StreamingProvider>,
+    hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
     listen: crate::oneself::store::ListenEnv,
 ) -> Result<(Arc<AppState>, axum::Router<()>), Box<dyn std::error::Error>> {
     let monitors = super::setup::create_monitors(&config);
@@ -78,7 +81,8 @@ async fn assemble_pulse_state(
     // the runner until the state below binds it.
     let turns = super::turns::TurnRunner::new();
     let (plugin_manager, plugin_routes) =
-        super::setup::init_and_start_plugins(&config, &root_dir, &mut tools, &turns).await?;
+        super::setup::init_and_start_plugins(&config, &root_dir, &mut tools, &turns, &hidden_calls)
+            .await?;
 
     // Platform awareness, then the system prompt (built after tools/plugins
     // so it carries this boot's AWARENESS.md)
@@ -138,9 +142,14 @@ async fn assemble_pulse_state(
         ledger: Arc::new(crate::ledger::LedgerRing::new(
             crate::ledger::DEFAULT_RING_CAPACITY,
         )),
-        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(&config, &root_dir),
+        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(
+            &config,
+            &root_dir,
+            &hidden_calls,
+        ),
         turns,
         receipts,
+        hidden_calls,
     });
     state.turns.bind(&state);
     Ok((state, plugin_routes))
