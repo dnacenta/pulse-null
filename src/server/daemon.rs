@@ -15,17 +15,22 @@ use super::{boot, setup, turns, AppState};
 use crate::config::Config;
 use crate::coordinator::control::Coordinator;
 use crate::events::EventBus;
+use crate::graph_service::{Extraction, GraphHandle};
 use crate::persist::PersistCoordinator;
 use crate::pidfile;
 use crate::scheduler::intent::IntentQueue;
 use crate::scheduler::Schedule;
-use crate::session_store::SessionStore;
+use crate::session_store::{EndedArchive, SessionStore};
 use crate::streaming::StreamingProvider;
 
 type BoxError = Box<dyn std::error::Error>;
 
 /// Where a graph server's data lives when `[graph] data_dir` is unset.
 const DEFAULT_GRAPH_DATA_DIR: &str = "/opt/pulse-null";
+/// Longest the shutdown waits on ingesting the archives it just wrote.
+const SHUTDOWN_INGEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest the shutdown waits for the graph store to close.
+const GRAPH_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Boot the daemon in `root_dir` and serve until `shutdown` completes, then
 /// shut down in order.
@@ -62,8 +67,11 @@ async fn boot(
     let hidden_calls = Arc::new(crate::hidden_calls::HiddenCalls::default());
     let provider = crate::providers::create_streaming_provider(&config, &root_dir, &hidden_calls)?;
     prepare_pulse_dir(&mut config, &root_dir).await?;
+    let graph = start_graph_service(&config, &root_dir).await;
     let (state, plugin_routes) =
-        assemble_state(config, root_dir, provider, hidden_calls, listen).await?;
+        assemble_state(config, root_dir, provider, hidden_calls, graph, listen).await?;
+    // The graph service and its extractor are up: queue what never landed.
+    crate::graph_ingest::catch_up_at_boot(&state);
     let (coordinator, app) = start_services(&state, plugin_routes).await?;
     let (listener, addr) = bind_listener(&state.config).await?;
     // Write PID file so `pulse-null down` can find us
@@ -154,14 +162,31 @@ fn graph_data_dir(config: &Config) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_GRAPH_DATA_DIR))
 }
 
-/// Start the SurrealDB server, provision the pulse database, and cache the
-/// graph stats for the prompt builder (which runs in sync context).
+/// Start the SurrealDB server and provision the pulse database.
 async fn start_graph_server(config: &Config, root_dir: &Path) -> Result<(), BoxError> {
     provision_graph(&graph_data_dir(config), config, root_dir)
         .await
-        .map_err(|e| e as BoxError)?;
-    crate::graph_context::cache_graph_stats(root_dir).await;
-    Ok(())
+        .map_err(|e| e as BoxError)
+}
+
+/// The pulse's graph service, when `[graph]` is on. For a graph server this
+/// boot started or reached, the stats the prompt builder reads (in sync
+/// context) are cached through it first.
+async fn start_graph_service(config: &Config, root_dir: &Path) -> Option<GraphHandle> {
+    let graph = GraphHandle::for_pulse(config, root_dir)?;
+    if caches_stats_at_boot(config) {
+        crate::graph_context::cache_graph_stats(&graph, root_dir).await;
+    }
+    Some(graph)
+}
+
+fn caches_stats_at_boot(config: &Config) -> bool {
+    // A test listener is not SurrealDB: no stats to read from it.
+    #[cfg(test)]
+    if config.graph.test_addr.is_some() {
+        return false;
+    }
+    !matches!(graph_boot(config), GraphBoot::Off)
 }
 
 /// The SurrealDB manager's error type.
@@ -209,13 +234,6 @@ async fn attach_system_graph(config: &mut Config, root: &Path) -> Result<(), Box
         config.graph.enabled = false;
         return Ok(());
     }
-    // A test listener is not SurrealDB. Skip the stats cache so boot does not
-    // open an embedded store against that address.
-    #[cfg(test)]
-    if config.graph.test_addr.is_some() {
-        return Ok(());
-    }
-    crate::graph_context::cache_graph_stats(root).await;
     Ok(())
 }
 
@@ -263,10 +281,11 @@ async fn assemble_state(
     root_dir: PathBuf,
     provider: Box<dyn StreamingProvider>,
     hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
+    graph: Option<GraphHandle>,
     listen: crate::oneself::store::ListenEnv,
 ) -> Result<(Arc<AppState>, Router<()>), BoxError> {
     let monitors = setup::create_monitors(&config);
-    let mut tools = setup::register_builtin_tools(&root_dir, &config);
+    let mut tools = setup::register_builtin_tools(&root_dir, graph.as_ref());
     tracing::info!("Registered {} built-in tool(s)", tools.definitions().len());
 
     let turns = turns::TurnRunner::new();
@@ -298,6 +317,14 @@ async fn assemble_state(
         &provider_name,
     )
     .await;
+    // Attached to the graph service, which hands it every archive ingested
+    // with extraction on.
+    crate::graph_extract::GraphExtractor::for_pulse(
+        &config,
+        &root_dir,
+        graph.as_ref(),
+        &hidden_calls,
+    );
     let state = Arc::new(AppState {
         config: config.clone(),
         provider,
@@ -322,11 +349,7 @@ async fn assemble_state(
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
         ledger,
-        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(
-            &config,
-            &root_dir,
-            &hidden_calls,
-        ),
+        graph,
         turns,
         receipts,
         hidden_calls,
@@ -579,8 +602,10 @@ async fn shut_down(
     let archived_paths = archive_sessions(state).await;
     clean_up_wal(state);
 
-    // 7. Ingest shutdown archives into the knowledge graph
+    // 7. Ingest shutdown archives into the knowledge graph, then close the
+    // store before its server can be stopped underneath it
     ingest_archives(state, archived_paths).await;
+    close_graph(state).await;
 
     // Shut down SurrealDB server if we own it
     stop_graph_server(&state.config).await;
@@ -646,7 +671,7 @@ async fn flush_persistence(state: &AppState) {
 /// Archive all sessions on shutdown and persist to disk. Shed while
 /// isolated: sessions may carry the ephemeral isolation tail, which must
 /// never reach disk (spec Stage 2 — nothing that writes).
-async fn archive_sessions(state: &AppState) -> Vec<PathBuf> {
+async fn archive_sessions(state: &AppState) -> Vec<EndedArchive> {
     if crate::server::isolation::is_active(&state.root_dir) {
         tracing::warn!("shutdown during ISOLATION — session archive/persist shed");
         return Vec::new();
@@ -683,33 +708,68 @@ fn remove_wal_files(wal: &crate::wal::WalWriter, keys: &[String]) {
 }
 
 /// Whether the shutdown archives go into the knowledge graph.
-fn ingests_on_shutdown(config: &Config, archived_paths: &[PathBuf]) -> bool {
+fn ingests_on_shutdown(config: &Config, archived_paths: &[EndedArchive]) -> bool {
     config.graph.enabled && config.graph.auto_ingest && !archived_paths.is_empty()
 }
 
-/// Uses spawn_blocking + a dedicated runtime because SurrealDB types are not
-/// Send. No extraction on the way out: the process is exiting and would kill
-/// it mid-archive. These stay pending for later.
-async fn ingest_archives(state: &Arc<AppState>, archived_paths: Vec<PathBuf>) {
-    if !ingests_on_shutdown(&state.config, &archived_paths) {
+/// Episodes only on the way out: the process is exiting and would kill an
+/// extraction mid-archive, so the owner's stay pending for later; anyone
+/// else's are never extracted (#148). Bounded: what is not ingested within
+/// [`SHUTDOWN_INGEST_BUDGET`] stays on disk.
+async fn ingest_archives(state: &Arc<AppState>, archived_paths: Vec<EndedArchive>) {
+    let Some(graph) = state
+        .graph
+        .as_ref()
+        .filter(|_| ingests_on_shutdown(&state.config, &archived_paths))
+    else {
         return;
+    };
+    let total = archived_paths.len();
+    let served = ingest_within(graph, archived_paths, SHUTDOWN_INGEST_BUDGET).await;
+    if served < total {
+        tracing::warn!(
+            "graph: shutdown ingest stopped after {}s with {served} of {total} archive(s) \
+             served; the rest stay on disk, not ingested",
+            SHUTDOWN_INGEST_BUDGET.as_secs()
+        );
     }
-    let state_for_graph = Arc::clone(state);
-    let _ = tokio::task::spawn_blocking(move || {
-        let rt = match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt,
-            Err(e) => {
-                tracing::warn!("graph ingest: failed to create runtime: {}", e);
-                return;
-            }
-        };
-        rt.block_on(async {
-            for path in &archived_paths {
-                crate::session::graph_ingest_archive(&state_for_graph.root_dir, path, None).await;
-            }
-        });
-    })
-    .await;
+}
+
+/// Ingest `archives` in order, as episodes only, until done or `budget`
+/// runs out. Returns how many were served.
+async fn ingest_within(
+    graph: &GraphHandle,
+    archives: Vec<EndedArchive>,
+    budget: std::time::Duration,
+) -> usize {
+    let mut served = 0;
+    let ingest_all = async {
+        for ended in archives {
+            let extraction = if ended.owner {
+                Extraction::Later
+            } else {
+                Extraction::Never
+            };
+            graph.ingest_and_wait(ended.path, extraction).await;
+            served += 1;
+        }
+    };
+    let _ = tokio::time::timeout(budget, ingest_all).await;
+    served
+}
+
+/// Drop the open graph store on its own thread, after the shutdown ingest,
+/// so a graph server this daemon stops is not stopped under it. Bounded.
+async fn close_graph(state: &AppState) {
+    let Some(graph) = &state.graph else {
+        return;
+    };
+    if !graph.close(GRAPH_CLOSE_BUDGET).await {
+        tracing::warn!(
+            "graph: the store did not close within {}s; shutting down anyway",
+            GRAPH_CLOSE_BUDGET.as_secs()
+        );
+    }
 }
 
 async fn stop_graph_server(config: &Config) {
@@ -957,13 +1017,59 @@ mod tests {
     #[test]
     fn shutdown_archives_reach_the_graph_only_when_it_ingests() {
         let mut config = offline_config();
-        let archived = vec![PathBuf::from("archive.md")];
+        let archived = vec![EndedArchive {
+            path: PathBuf::from("archive.md"),
+            owner: true,
+        }];
         assert!(!ingests_on_shutdown(&config, &archived));
         config.graph.enabled = true;
         assert!(ingests_on_shutdown(&config, &archived));
         assert!(!ingests_on_shutdown(&config, &[]));
         config.graph.auto_ingest = false;
         assert!(!ingests_on_shutdown(&config, &archived));
+    }
+
+    #[tokio::test]
+    async fn shutdown_ingest_is_episodes_only_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let archives: Vec<EndedArchive> = (1..=3)
+            .map(|log| {
+                let path = dir.path().join(format!("conversation-{log:03}.md"));
+                std::fs::write(&path, "### D\n\nhello\n").unwrap();
+                EndedArchive {
+                    path,
+                    owner: log != 2,
+                }
+            })
+            .collect();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+
+        let served = ingest_within(&graph, archives.clone(), Duration::from_secs(30)).await;
+        assert_eq!(served, 3);
+        assert!(fake.extracted().is_empty(), "no extraction on the way out");
+        assert_eq!(
+            fake.calls(),
+            [
+                "ingest conversation-001",
+                "ingest conversation-002",
+                "never-extract 2",
+                "ingest conversation-003",
+            ],
+            "the owner's wait for a catch-up, a guest's are closed"
+        );
+        assert!(graph.close(Duration::from_secs(5)).await);
+
+        // A service still busy when the budget runs out: nothing more waits.
+        fake.hold_stats();
+        let held = tokio::spawn({
+            let graph = graph.clone();
+            async move { graph.stats().await }
+        });
+        fake.stats_started().await;
+        let served = ingest_within(&graph, archives, Duration::from_millis(50)).await;
+        assert_eq!(served, 0);
+        fake.release();
+        held.await.unwrap().unwrap();
     }
 
     #[test]

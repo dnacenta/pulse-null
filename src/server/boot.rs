@@ -40,8 +40,11 @@ pub async fn boot_pulse(
     super::ensure_infrastructure(&root_dir);
     let hidden_calls = Arc::new(crate::hidden_calls::HiddenCalls::default());
     let provider = crate::providers::create_streaming_provider(&config, &root_dir, &hidden_calls)?;
+    let graph = crate::graph_service::GraphHandle::for_pulse(&config, &root_dir);
     let (state, plugin_routes) =
-        assemble_pulse_state(config, root_dir, provider, hidden_calls, listen).await?;
+        assemble_pulse_state(config, root_dir, provider, hidden_calls, graph, listen).await?;
+    // The graph service and its extractor are up: queue what never landed.
+    crate::graph_ingest::catch_up_at_boot(&state);
 
     // Scheduler — gated on control-plane leadership (fail-open: the pulse's
     // interactive surfaces never wait on the coordinator).
@@ -72,10 +75,11 @@ async fn assemble_pulse_state(
     root_dir: PathBuf,
     provider: Box<dyn crate::streaming::StreamingProvider>,
     hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
+    graph: Option<crate::graph_service::GraphHandle>,
     listen: crate::oneself::store::ListenEnv,
 ) -> Result<(Arc<AppState>, axum::Router<()>), Box<dyn std::error::Error>> {
     let monitors = super::setup::create_monitors(&config);
-    let mut tools = super::setup::register_builtin_tools(&root_dir, &config);
+    let mut tools = super::setup::register_builtin_tools(&root_dir, graph.as_ref());
 
     // Plugins (init, start, collect tools + routes); their turns wait on
     // the runner until the state below binds it.
@@ -116,6 +120,14 @@ async fn assemble_pulse_state(
         &provider_name,
     )
     .await;
+    // Attached to the graph service, which hands it every archive ingested
+    // with extraction on.
+    crate::graph_extract::GraphExtractor::for_pulse(
+        &config,
+        &root_dir,
+        graph.as_ref(),
+        &hidden_calls,
+    );
     let state = Arc::new(AppState {
         config: config.clone(),
         provider,
@@ -142,11 +154,7 @@ async fn assemble_pulse_state(
         ledger: Arc::new(crate::ledger::LedgerRing::new(
             crate::ledger::DEFAULT_RING_CAPACITY,
         )),
-        graph_extractor: crate::graph_extract::GraphExtractor::for_pulse(
-            &config,
-            &root_dir,
-            &hidden_calls,
-        ),
+        graph,
         turns,
         receipts,
         hidden_calls,

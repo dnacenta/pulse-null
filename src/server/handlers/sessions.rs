@@ -76,6 +76,7 @@ pub async fn reset_session(
         &mut session.data,
         &state.root_dir,
         &state.config.pulse.name,
+        crate::session_store::RESET_BY_HAND,
     );
 
     session.mark_dirty();

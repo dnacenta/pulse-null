@@ -337,8 +337,27 @@ fn reset_now(turn: &TurnScope<'_>, data: &mut SessionData) {
         if let Some(ended) = crate::session_store::begin_fresh(data) {
             state.session_store.queue_ended_call(ended);
         }
-    } else {
-        crate::session_store::reset_session(data, &state.root_dir, &state.config.pulse.name);
+    } else if let Some(archive) = crate::session_store::reset_session(
+        data,
+        &state.root_dir,
+        &state.config.pulse.name,
+        crate::session_store::RESET_AT_LIMIT,
+    ) {
+        ingest_reset_archive(turn, archive);
+    }
+}
+
+/// Queue the archive a reset just wrote for ingest, ahead of anything this
+/// turn asks of the graph. Only the owner's sessions go on to extraction; a
+/// guest's or a peer's become episodes only, for good (#148). Never waits:
+/// a full queue leaves the archive on disk, not ingested.
+fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) {
+    if let Some(graph) = turn.state.ingest_graph() {
+        let extraction = crate::graph_service::Extraction::for_session(
+            turn.key.is_owner(),
+            turn.state.config.graph.extract,
+        );
+        graph.ingest(archive, extraction);
     }
 }
 
@@ -665,7 +684,7 @@ pub(super) async fn commit_turn(
     // Enforce hard cap on stored messages (safety backstop — session caps
     // should fire first)
     session.data.enforce_message_cap();
-    record_conversation_outcome(turn, &session.data, &result).await;
+    record_conversation_outcome(turn, &session.data, &result);
     if turn.persists() {
         super::maybe_checkpoint(
             turn.state,
@@ -913,12 +932,9 @@ fn context_quality_score(messages: &[Message], system_prompt_tokens: usize, tota
 
 /// Record the conversation outcome for caliber-echo (shed in isolation), and
 /// the best-effort utility feedback to recall-echo it implies (see
-/// utility-feedback-loop-spec.md).
-async fn record_conversation_outcome(
-    turn: &TurnScope<'_>,
-    data: &SessionData,
-    result: &ToolLoopResult,
-) {
+/// utility-feedback-loop-spec.md). The feedback is only queued: the turn
+/// never waits on the graph while it holds the session.
+fn record_conversation_outcome(turn: &TurnScope<'_>, data: &SessionData, result: &ToolLoopResult) {
     let state = turn.state;
     if state.outcome_tracker.is_none() || turn.isolated {
         return;
@@ -941,12 +957,12 @@ async fn record_conversation_outcome(
         tracing::warn!("Failed to record conversation outcome: {}", e);
     }
     crate::graph_feedback::bridge_feedback(
+        state.graph.as_ref(),
         &state.root_dir,
         &turn.correlation_id,
         &outcome_label,
         &result.text,
-    )
-    .await;
+    );
 }
 
 /// Mark the session dirty and persist it (a voice call is never persisted:

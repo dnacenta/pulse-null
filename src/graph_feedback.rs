@@ -19,6 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::graph_service::{Feedback, GraphHandle};
+
 /// Subdirectory under each pulse's root holding learning artifacts.
 const LEARNING_DIR: &str = "learning";
 
@@ -175,19 +177,16 @@ fn outcome_kind_for(outcome: &str) -> Option<recall_echo::graph::utility::Outcom
     }
 }
 
-/// Bridge: after recording an outcome on disk, push utility feedback to
-/// recall-echo. Best-effort — every error path warns and returns without
-/// propagating.
+/// Bridge: after recording an outcome on disk, hand utility feedback to the
+/// pulse's graph service. Never waits for the graph: the feedback is only
+/// queued, and the service records it and logs a failure. `graph` is `None`
+/// when the pulse has no graph.
 ///
 /// `correlation_id` must match the value passed to `task_context::scope`
 /// during the LLM tool loop, so the manifest reader can union the right
 /// retrieval set.
-///
-/// TODO(v0.31.0): share an `Arc<GraphMemory>` on `AppState` rather than
-/// opening a fresh connection per call. Same applies to `graph_query`.
-/// See PR #67 audit, PERF-002. Sub-Hz call frequency means this is a
-/// scaling concern, not a correctness one.
-pub async fn bridge_feedback(
+pub fn bridge_feedback(
+    graph: Option<&GraphHandle>,
     pulse_root: &Path,
     correlation_id: &str,
     outcome: &str,
@@ -200,21 +199,16 @@ pub async fn bridge_feedback(
     if retrieved.is_empty() {
         return;
     }
-    let used = classify_used(&retrieved, response_text);
-    let graph_dir = pulse_root.join("memory").join("graph");
-    let gm = match recall_echo::graph::GraphMemory::open(&graph_dir).await {
-        Ok(gm) => gm,
-        Err(e) => {
-            tracing::warn!("utility feedback {correlation_id}: open graph failed: {e}");
-            return;
-        }
+    let Some(graph) = graph else {
+        return;
     };
-    if let Err(e) = gm
-        .record_outcome_feedback(correlation_id, kind, &retrieved, Some(&used))
-        .await
-    {
-        tracing::warn!("utility feedback {correlation_id}: record failed: {e}");
-    }
+    let used = classify_used(&retrieved, response_text);
+    graph.record_feedback(Feedback {
+        correlation_id: correlation_id.to_string(),
+        outcome: kind,
+        retrieved,
+        used,
+    });
 }
 
 #[cfg(test)]
@@ -348,29 +342,38 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_skips_when_outcome_is_unrecognized() {
-        // Surprising and unknown strings return early before any I/O.
-        // We assert by giving a pulse_root that does not exist — if the
-        // function tried to read the manifest or open the graph, it would
-        // log warnings (and we'd see test output noise). Either way, no
-        // panic and no graph open is verifiable by absence of a learning
-        // dir afterward.
+        // Surprising and unknown strings return before any I/O: no manifest
+        // read, no graph request.
         let temp = tempfile::tempdir().unwrap();
-        bridge_feedback(temp.path(), "task-x", "surprising", "anything").await;
-        bridge_feedback(temp.path(), "task-x", "wat", "anything").await;
-        // No file/dir should be created — bridge returned before
-        // read_retrieval_set even ran.
-        assert!(!temp.path().join(LEARNING_DIR).exists());
+        emit_manifest_blocking(temp.path(), Some("task-x"), &["ent-a".to_string()]);
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        bridge_feedback(Some(&graph), temp.path(), "task-x", "surprising", "x");
+        bridge_feedback(Some(&graph), temp.path(), "task-x", "wat", "x");
+        graph.stats().await.unwrap();
+        assert_eq!(fake.calls(), ["stats"]);
     }
 
     #[tokio::test]
     async fn bridge_skips_when_no_manifest_matches() {
         // Valid outcome string, but no manifest entry exists for the
-        // correlation_id — bridge must return before opening the graph
-        // (otherwise a real GraphMemory::open attempt would error and
-        // log; we assert no panic and that we return cleanly).
+        // correlation_id: the graph is never asked.
         let temp = tempfile::tempdir().unwrap();
-        bridge_feedback(temp.path(), "task-no-such", "success", "ok").await;
-        // Reaching this assertion means bridge returned without trying
-        // to open SurrealDB.
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        bridge_feedback(Some(&graph), temp.path(), "task-no-such", "success", "ok");
+        graph.stats().await.unwrap();
+        assert_eq!(fake.calls(), ["stats"]);
+    }
+
+    #[tokio::test]
+    async fn bridge_records_feedback_for_a_retrieval_through_the_graph_service() {
+        let temp = tempfile::tempdir().unwrap();
+        emit_manifest_blocking(temp.path(), Some("task-1"), &["ent-a".to_string()]);
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        bridge_feedback(Some(&graph), temp.path(), "task-1", "success", "ok");
+        graph.stats().await.unwrap();
+        assert_eq!(fake.calls(), ["feedback task-1", "stats"]);
+
+        // No graph: nothing to record into, and nothing fails.
+        bridge_feedback(None, temp.path(), "task-1", "success", "ok");
     }
 }

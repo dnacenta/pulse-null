@@ -373,12 +373,28 @@ impl SessionData {
     }
 }
 
+/// The archive trigger of a session a turn reset at its limits.
+pub const RESET_AT_LIMIT: &str = "session-reset";
+/// The archive trigger of a session reset through `/api/sessions/reset`.
+pub const RESET_BY_HAND: &str = "manual-reset";
+/// The archive trigger of a voice call still open at shutdown. Calls stay
+/// out of the graph, so they never share a trigger with sessions.
+const CALL_AT_SHUTDOWN: &str = "call-shutdown";
+
 /// Reset a session with a structured handoff.
 ///
 /// Archives the current conversation (via end_session), clears the session,
 /// and inserts a handoff summary as the first message of the new session.
 /// Returns the archive path if archiving succeeded.
-pub fn reset_session(data: &mut SessionData, root_dir: &Path, pulse_name: &str) -> Option<PathBuf> {
+///
+/// `trigger` names the reset in the archive: [`RESET_AT_LIMIT`] for a turn
+/// that found its session over a limit, [`RESET_BY_HAND`] for the API.
+pub fn reset_session(
+    data: &mut SessionData,
+    root_dir: &Path,
+    pulse_name: &str,
+    trigger: &str,
+) -> Option<PathBuf> {
     let ended = begin_fresh(data)?;
 
     // Archive the CLEAN TRUNK through the full pipeline (archive + EPHEMERAL +
@@ -392,7 +408,7 @@ pub fn reset_session(data: &mut SessionData, root_dir: &Path, pulse_name: &str) 
         pulse_name,
         &ended.messages,
         &ended.channel,
-        "session-reset",
+        trigger,
         Some(&ended.key),
     );
     crate::session::archive_quarantine(root_dir, pulse_name, &ended.key, &ended.quarantine);
@@ -539,6 +555,23 @@ fn archive_on_shutdown(
     .inspect(|path| tracing::info!("Archived session {} to {}", key, path.display()));
     crate::session::archive_quarantine(root_dir, pulse_name, key, &data.quarantine);
     path
+}
+
+/// An archive an ended session left, and whether the session was the
+/// owner's: only the owner's are ever extracted (#148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedArchive {
+    pub path: PathBuf,
+    pub owner: bool,
+}
+
+impl EndedArchive {
+    fn of(path: PathBuf, key: &str) -> Self {
+        Self {
+            path,
+            owner: crate::session_key::SessionKey::from_stored(key).is_owner(),
+        }
+    }
 }
 
 /// Resolve a raw channel+sender pair into an identity class.
@@ -1213,8 +1246,9 @@ impl SessionStore {
     }
 
     /// Clean up expired sessions, archiving them first.
-    /// Returns the paths of any archived conversations (for graph ingestion).
-    pub async fn cleanup_expired(&self, root_dir: &Path, pulse_name: &str) -> Vec<PathBuf> {
+    /// Returns the archived conversations and whose they were (for graph
+    /// ingestion).
+    pub async fn cleanup_expired(&self, root_dir: &Path, pulse_name: &str) -> Vec<EndedArchive> {
         let mut expired_keys = Vec::new();
 
         {
@@ -1246,7 +1280,7 @@ impl SessionStore {
                         "session-expired",
                         Some(key),
                     ) {
-                        archived_paths.push(path);
+                        archived_paths.push(EndedArchive::of(path, key));
                     }
                 }
 
@@ -1263,24 +1297,23 @@ impl SessionStore {
     }
 
     /// Archive all sessions (for shutdown).
-    /// Returns the paths of archived conversations (for graph ingestion).
-    pub async fn archive_all(&self, root_dir: &Path, pulse_name: &str) -> Vec<PathBuf> {
+    /// Returns the archived conversations and whose they were (for graph
+    /// ingestion).
+    pub async fn archive_all(&self, root_dir: &Path, pulse_name: &str) -> Vec<EndedArchive> {
         let sessions = self.sessions.read().await;
         let mut archived_paths = Vec::new();
         for (key, session) in sessions.iter() {
             let session = session.read().await;
-            archived_paths.extend(archive_on_shutdown(
-                root_dir,
-                pulse_name,
-                key,
-                &session.data,
-            ));
+            archived_paths.extend(
+                archive_on_shutdown(root_dir, pulse_name, key, &session.data)
+                    .map(|path| EndedArchive::of(path, key)),
+            );
         }
 
         // Voice calls end with the process: archived here, in line (the
         // process is exiting), the same way the sweep archives them.
         for data in self.take_all_calls().await {
-            archive_call(root_dir, pulse_name, &data, "server-shutdown");
+            archive_call(root_dir, pulse_name, &data, CALL_AT_SHUTDOWN);
         }
 
         // Persist all to disk so they can be restored on restart
@@ -1933,7 +1966,7 @@ mod tests {
         session.data.quarantine.push(user_msg("spicy"));
         session.data.quarantine.push(asst_msg("opus reply"));
 
-        let archive = reset_session(&mut session.data, tmp.path(), "TestPulse");
+        let archive = reset_session(&mut session.data, tmp.path(), "TestPulse", RESET_AT_LIMIT);
 
         assert!(
             archive.is_some(),
@@ -1945,6 +1978,21 @@ mod tests {
         );
         // Trunk is cleared, then a handoff message is inserted.
         assert!(session.data.messages.len() <= 1);
+    }
+
+    /// A reset by hand is told apart from one at the session's limits: the
+    /// graph's catch-up takes only the latter.
+    #[test]
+    fn a_reset_names_its_trigger_in_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        for trigger in [RESET_AT_LIMIT, RESET_BY_HAND] {
+            let mut session = Session::new("owner".into(), "chat".into(), "owner".into());
+            session.data.messages.push(user_msg("hello"));
+            let archive = reset_session(&mut session.data, tmp.path(), "TestPulse", trigger)
+                .expect("an archive");
+            let text = fs::read_to_string(archive).unwrap();
+            assert!(text.contains(&format!("trigger: {trigger}\n")), "{text}");
+        }
     }
 
     #[test]
@@ -1969,7 +2017,7 @@ mod tests {
             .quarantine
             .push(asst_msg("opus reply to the spicy question"));
 
-        reset_session(&mut session.data, tmp.path(), "TestPulse");
+        reset_session(&mut session.data, tmp.path(), "TestPulse", RESET_AT_LIMIT);
 
         // EPHEMERAL must contain the clean trunk topic and NOT the quarantined
         // content (SEC-003) — EPHEMERAL auto-loads into the default model.
@@ -2455,6 +2503,10 @@ mod load_and_shutdown_tests {
         let archived = archived_texts(dir.path());
         assert!(archived.contains("on the trunk"));
         assert!(archived.contains("ended call"));
+        assert!(
+            archived.contains("trigger: call-shutdown"),
+            "a call never shares the sessions' shutdown trigger"
+        );
         assert!(
             !archived.contains("refused words"),
             "quarantine never reaches the archive"

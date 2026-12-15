@@ -68,8 +68,9 @@ Every key:
 | `autonomy` | `max_intents_per_hour` | `10` | Intent rate cap |
 | `autonomy` | `max_queue_size` | `20` | Queued intents |
 | `autonomy` | `max_chain_depth` | `5` | How deep intents may spawn intents |
-| `graph` | `extract` | init: `true` | Background graph extraction per new archive |
+| `graph` | `extract` | init: `true` | Background graph extraction of new archives: the owner's sessions, the pulse's own tasks, and dialogues with an authenticated local peer (`comms`). A guest's session, a peer's `/chat` session and a dialogue with an unauthenticated peer are never extracted; an archive whose session key is not the owner's is refused again at extraction time. Off while `memory/.recall-echo.toml` keeps the store embedded, or cannot be read: extraction opens a store of its own, and an embedded store admits one process (said once at boot). With `[graph] mode = "server"` here, the graph opens only if `memory/.recall-echo.toml` also says `mode = "server"`; it is never opened embedded instead |
 | `graph` | `extract_daily_token_budget` | init: `2000000` | Extraction token cap per UTC day (`0` = none) |
+| `graph` | `allow_model_download` | `false` | Let the graph fetch its embedding model when the cache lacks a file. Off: the model must already be cached in `HF_HOME` when set, else `RECALL_ECHO_MODELS_DIR`, else `memory/graph/models`. Until it is, these are refused with one warning that names the directory: archive ingest, recall, the pipeline and vigil syncs, `graph_query` search and episodes, background extraction (archives stay pending) and the outreach novelty check (candidates are rejected). The rest of the graph still answers |
 | `context_buffer` | `pulse_filter` | `true` | On shared channels, drop other pulses' messages from context |
 | `tui` | `theme`, `motion`, `nerd_font` | `gruvbox`, `full`, `auto` | See [tui.md](tui.md) |
 | `plugin_turns` | `daily_turns` | `150` | Guest turns per plugin, and HTTP voice turns as their own day, per UTC day; counted in memory, so a restart starts the day again; the owner's turns don't count (`0` = no cap) |
@@ -89,6 +90,49 @@ Anchor backends are not in this file. They are read from `/etc/pulse-null/anchor
 Also present, with defaults: `[owner]`, `[prediction]`, `[tension]`, `[outreach]`,
 `[sessions]`, `[session_health]`, `[platform]`, `[system_prompt_budget]`, `[peers]`,
 `[plugins]`.
+
+## Knowledge graph
+
+**The embedded store belongs to the pulse.** The store mode is `[graph] mode` in
+`memory/.recall-echo.toml`, which must match `pulse-null.toml`. Embedded, the pulse opens
+its store (`memory/graph/surreal`) on the first graph request and holds it while it runs,
+so recall-echo's CLI, MCP and hooks cannot open the same store then. If another process
+holds it when the pulse needs it (or, briefly, a schema migration does), the pulse logs
+one warning naming the store, and graph requests (the `graph_query` tool included) fail
+with the same explanation until it is free. Use `mode = "server"` in both files when they
+need the graph too.
+
+**Ingest ledger and boot catch-up.** `<pulse>/graph_ingest.json` records which session
+archives (`archives/conversations/conversation-NNN.md`) are in the graph:
+
+```json
+{"watermark": 41, "above": [43, 47]}
+```
+
+Every archive up to `watermark` is ingested, or is not one to ingest; `above` lists the
+ones past it that are ingested or passed over. It moves only when an ingest is complete:
+an archive whose ingest was refused (the model is not cached), dropped (the graph queue
+was full), timed out, failed, wrote only some of its chunks, or was cut short at shutdown
+stays pending, and so does an untrusted archive whose "never extract" mark did not land.
+The file is synced and renamed into place. If it cannot be read or parsed, it is left as
+it is, with one warning, and nothing is caught up that boot.
+
+At each boot, once the graph is up, a background task looks at up to 256 archives past
+the watermark (regular files only, the first 8 KiB of each) and feeds up to 32 pending
+ones to the graph one at a time, oldest first, so live requests get in between; the rest
+wait for the next boot. An archive that cannot be read stays pending, with a warning.
+
+Only archives a live path ingests are caught up: a reset at the session's limits, the TTL
+cleanup, the shutdown, a scheduled task or research run, a peer dialogue. Voice calls,
+manual resets (`/api/sessions/reset`), crash recoveries, WAL checkpoints, compaction
+archives, recall-echo's own archives and anything unknown are passed over for good.
+Trust is read from the archive's header: a session is the owner's only with the owner's
+key there, and a peer dialogue is trusted only with `trust: local-peer`. A guest's or a
+peer's session, and a dialogue with an unauthenticated peer, are caught up as episodes
+only and never extracted; the owner's is extracted when `extract` is on, and a task's or
+a research run's likewise. Nothing is caught up while `enabled` or `auto_ingest` is off,
+or while the pulse is isolated. The first boot with this file starts it at the newest
+archive on disk, so older archives are not replayed.
 
 ## Environment
 

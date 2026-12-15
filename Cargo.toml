@@ -86,7 +86,7 @@ base64 = "0.22"
 pulse-system-types = "0.7"
 
 # Core dependencies (always included — these define a pulse)
-recall-echo = { git = "https://github.com/dnacenta/recall-echo.git", tag = "v6.0.0", default-features = false, features = ["pulse-null", "server", "llm"] }
+recall-echo = { git = "https://github.com/dnacenta/recall-echo.git", tag = "v6.0.0", default-features = false, features = ["pulse-null", "embedded", "server", "llm"] }
 
 # SurrealDB (for server provisioning — per-pulse DB/user creation)
 surrealdb = { version = "3", default-features = false, features = ["protocol-ws"] }

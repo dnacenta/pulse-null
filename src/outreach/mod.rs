@@ -620,7 +620,7 @@ pub async fn admit_async(
     now: DateTime<Utc>,
 ) -> Admission {
     let joined = tokio::task::spawn_blocking(move || {
-        let novelty = novelty::EmbeddingNovelty::new(&root_dir);
+        let novelty = novelty::EmbeddingNovelty::new(&root_dir, config.graph.allow_model_download);
         admit(
             &AdmissionContext {
                 root_dir: &root_dir,

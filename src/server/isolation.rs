@@ -303,11 +303,12 @@ mod tests {
         assert!(!is_active(dir.path()));
     }
 
-    #[test]
-    fn readonly_tool_set_has_no_writers() {
+    #[tokio::test]
+    async fn readonly_tool_set_has_no_writers() {
         let dir = tempfile::tempdir().unwrap();
-        let config = crate::config::test_support::minimal_config();
-        let names = crate::server::setup::register_readonly_tools(dir.path(), &config).names();
+        let (graph, _fake) = crate::graph_service::testing::fake_graph();
+        let names = crate::server::setup::register_readonly_tools(dir.path(), Some(&graph)).names();
+        assert!(names.iter().any(|n| n == "graph_query"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("write")), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("fetch")), "{names:?}");
     }

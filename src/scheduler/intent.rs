@@ -1185,13 +1185,10 @@ async fn execute_intent(
             );
 
             // Graph auto-ingest if enabled
-            if state.config.graph.enabled && state.config.graph.auto_ingest {
-                crate::session::graph_ingest_archive(
-                    &root_dir,
-                    &archive_path,
-                    state.graph_extractor.as_ref(),
-                )
-                .await;
+            if let Some(graph) = state.ingest_graph() {
+                graph
+                    .ingest_and_wait(archive_path.clone(), crate::graph_service::Extraction::Now)
+                    .await;
             }
 
             // Emit PostInteraction event — archive verified
@@ -1263,12 +1260,12 @@ async fn execute_intent(
         }
         // Best-effort utility feedback to recall-echo. See utility-feedback-loop-spec.md.
         crate::graph_feedback::bridge_feedback(
+            state.graph.as_ref(),
             &root_dir,
             &intent.id,
             &outcome_kind,
             &parsed.clean_content,
-        )
-        .await;
+        );
     }
 
     // Extract cognitive signals and check for health changes
@@ -1334,14 +1331,12 @@ async fn execute_intent(
         crate::scheduler::emit_pipeline_alerts(state, &health);
     }
 
-    // Graph pipeline sync (if enabled)
-    if state.config.graph.enabled && state.config.graph.pipeline_sync {
-        crate::session::graph_sync_pipeline(&root_dir).await;
-    }
-
-    // Graph vigil sync (if enabled)
-    if state.config.graph.enabled {
-        crate::session::graph_sync_vigil(&root_dir).await;
+    // Graph pipeline and vigil syncs (if enabled)
+    if let Some(graph) = &state.graph {
+        if state.config.graph.pipeline_sync {
+            crate::session::graph_sync_pipeline(graph, &root_dir).await;
+        }
+        crate::session::graph_sync_vigil(graph, &root_dir).await;
     }
 
     if state.receipts.is_on() {

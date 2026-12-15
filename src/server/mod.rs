@@ -76,9 +76,12 @@ pub struct AppState {
     /// Cap on open `/api/comms/{id}/stream` watchers — its own pool, so a
     /// watched dialogue never refuses an `/api/events` client.
     pub comms_permits: Arc<tokio::sync::Semaphore>,
-    /// Background entity extraction for freshly ingested archives; `None`
-    /// when `[graph]` turns it off.
-    pub graph_extractor: Option<crate::graph_extract::GraphExtractor>,
+    /// The pulse's one way into its knowledge graph; `None` when `[graph]
+    /// enabled` is off. The pulse's own code opens the store only through
+    /// this; the one other opener is recall-echo's extraction, which opens a
+    /// store of its own and so runs only against a server. The background
+    /// extractor, when there is one, is attached to it.
+    pub graph: Option<crate::graph_service::GraphHandle>,
     /// In-process turns for plugins (PN-110), bound to this state once it
     /// exists. Plugins hold clones; shutdown closes and drains it.
     pub turns: turns::TurnRunner,
@@ -88,6 +91,16 @@ pub struct AppState {
     /// response and stream `done`. The pulse's CLI providers and its graph
     /// extractor count on the same ledger.
     pub hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
+}
+
+impl AppState {
+    /// The graph to ingest archives into, when `[graph] auto_ingest` is on.
+    #[must_use]
+    pub fn ingest_graph(&self) -> Option<&crate::graph_service::GraphHandle> {
+        self.graph
+            .as_ref()
+            .filter(|_| self.config.graph.auto_ingest)
+    }
 }
 
 /// Concurrent `/api/events` connections before a 503.

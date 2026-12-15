@@ -570,20 +570,17 @@ fn archive(
                 Some(path.as_path()),
             );
             state.event_bus.emit(interaction.to_event());
-            if state.config.graph.enabled && state.config.graph.auto_ingest {
+            if let Some(graph) = state.ingest_graph() {
                 // Entity extraction (an LLM pass over the text, on the daily
                 // budget) only for an authenticated local peer; anything
                 // less trusted gets episodes only.
-                let extract = matches!(trust, ConversationTrust::LocalPeer);
-                let state = Arc::clone(state);
-                tokio::spawn(async move {
-                    crate::session::graph_ingest_archive(
-                        &state.root_dir,
-                        &path,
-                        state.graph_extractor.as_ref().filter(|_| extract),
-                    )
-                    .await;
-                });
+                let extraction = if matches!(trust, ConversationTrust::LocalPeer) {
+                    crate::graph_service::Extraction::Now
+                } else {
+                    crate::graph_service::Extraction::Never
+                };
+                let graph = graph.clone();
+                tokio::spawn(async move { graph.ingest_and_wait(path, extraction).await });
             }
             true
         }
@@ -763,7 +760,7 @@ impl DialogueRun {
             crate::server::isolation::is_active(&state.root_dir),
         );
         let narrowed =
-            crate::server::setup::narrowed_tools(&state.root_dir, &state.config, surface);
+            crate::server::setup::narrowed_tools(&state.root_dir, state.graph.as_ref(), surface);
         tool_loop::invoke_with_tool_loop(
             state.provider.as_ref(),
             narrowed.as_ref().unwrap_or(&state.tools),

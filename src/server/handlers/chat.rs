@@ -410,7 +410,7 @@ async fn run_resolved_turn(
     // tools); a guest or peer none at all.
     let surface = crate::tool_surface::effective(crate::tool_surface::current(), turn.isolated);
     let narrowed_tools =
-        crate::server::setup::narrowed_tools(&state.root_dir, &state.config, surface);
+        crate::server::setup::narrowed_tools(&state.root_dir, state.graph.as_ref(), surface);
     let active_tools = narrowed_tools.as_ref().unwrap_or(&state.tools);
 
     // The default (fable) model always runs first; on an AUP refusal the same

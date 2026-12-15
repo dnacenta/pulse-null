@@ -11,16 +11,21 @@
 //! ```text
 //! boot catch-up (log > watermark) ─────────┐
 //!                                          ▼
-//! graph_ingest_archive ──enqueue(log)──▶ queue ──▶ one worker ──▶ recall-echo
+//! graph service ingest ──enqueue(log)──▶ queue ──▶ one worker ──▶ recall-echo
 //!                                         (≤64)     │               extract_archive
 //!                                                   ├─ isolated?        skip
 //!                                                   ├─ paused today?    skip
 //!                                                   ├─ budget spent?    skip
+//!                                                   ├─ not the owner's? refuse, close
 //!                                                   └─ extract, charge the ledger
 //! ```
 //!
 //! Discipline:
 //!
+//! - **Only the owner's sessions.** An archive whose session key names a
+//!   guest or a peer is refused here and closed to extraction, whatever its
+//!   ingest managed to mark (#148). Archives without a key (tasks, peer
+//!   dialogues) are judged at ingest.
 //! - **Never blocks chat.** Enqueueing is a lock and a push; the work runs on
 //!   its own task.
 //! - **One at a time.** A single worker drains the queue; a second archive
@@ -47,6 +52,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,7 +63,9 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::graph_service::{GraphHandle, StoreMode, WeakGraphHandle};
 use crate::hidden_calls::HiddenCalls;
+use crate::session_key::SessionKey;
 
 /// Archives waiting beyond the one in flight. More than this and the newest
 /// is left for a backfill rather than queued without bound.
@@ -86,37 +94,161 @@ pub trait ExtractBackend: Send + Sync {
 
     /// Log numbers the store still has awaiting extraction.
     fn pending(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u32>, String>> + Send + '_>>;
+
+    /// Close archive `log_number` to extraction for good, so no pending scan
+    /// lists it again.
+    fn close(
+        &self,
+        log_number: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 }
 
-/// The real backend: recall-echo, on this pulse's memory.
+/// The real backend: recall-echo, on this pulse's memory. The pending scan
+/// goes through the pulse's graph service; extraction itself opens a store
+/// of its own, which is why it only runs on a server-mode store.
 struct RecallBackend {
     memory_dir: PathBuf,
     overrides: CliOverrides,
+    graph: WeakGraphHandle,
+    /// Where the embedding model extraction loads is cached.
+    model_cache: PathBuf,
+    allow_model_download: bool,
+    /// The missing-model WARN was given.
+    warned: AtomicBool,
+}
+
+impl RecallBackend {
+    /// Why extraction must not run now: it would download the embedding
+    /// model, which `[graph] allow_model_download` forbids. Says so once.
+    fn download_refusal(&self) -> Option<String> {
+        if !crate::graph_service::download_refused(&self.model_cache, self.allow_model_download) {
+            return None;
+        }
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                "graph: extraction skipped: the embedding model is not fully cached in {} and \
+                 [graph] allow_model_download is off; archives stay pending until it is",
+                self.model_cache.display()
+            );
+        }
+        Some(format!(
+            "the embedding model is not cached in {} and downloads are off",
+            self.model_cache.display()
+        ))
+    }
 }
 
 impl ExtractBackend for RecallBackend {
     fn extract(&self, log_number: u32) -> Pin<Box<dyn Future<Output = ExtractResult> + Send + '_>> {
-        Box::pin(recall_echo::archive_extract::extract_archive(
-            &self.memory_dir,
-            log_number,
-            &self.overrides,
-        ))
+        Box::pin(async move {
+            if let Some(refusal) = self.download_refusal() {
+                return Err(ExtractArchiveError::ProviderUnavailable(refusal));
+            }
+            recall_echo::archive_extract::extract_archive(
+                &self.memory_dir,
+                log_number,
+                &self.overrides,
+            )
+            .await
+        })
     }
 
     fn pending(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u32>, String>> + Send + '_>> {
         Box::pin(async move {
-            let graph = recall_echo::graph::GraphMemory::open(&self.memory_dir.join("graph"))
+            self.graph
+                .unextracted_logs()
                 .await
-                .map_err(|e| format!("graph open: {e}"))?;
-            let logs = graph
-                .unextracted_log_numbers()
-                .await
-                .map_err(|e| format!("pending scan: {e}"))?;
-            Ok(logs
-                .into_iter()
-                .filter_map(|log| u32::try_from(log).ok())
-                .collect())
+                .map_err(|e| format!("pending scan: {e}"))
         })
+    }
+
+    fn close(
+        &self,
+        log_number: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            self.graph
+                .never_extract(log_number)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+// ── Whose archive ───────────────────────────────────────────────────────
+
+/// The archive recall-echo extracts for `log_number`, found the way it finds
+/// it: `<memory>/conversations`, else `<pulse>/conversations`, under any of
+/// its file names.
+fn archive_file(memory_dir: &Path, log_number: u32) -> Option<PathBuf> {
+    let dir = [
+        Some(memory_dir.join("conversations")),
+        memory_dir.parent().map(|p| p.join("conversations")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| dir.exists())?;
+    [
+        format!("conversation-{log_number:03}.md"),
+        format!("conversation-{log_number}.md"),
+        format!("archive-log-{log_number:03}.md"),
+        format!("archive-log-{log_number}.md"),
+    ]
+    .into_iter()
+    .map(|name| dir.join(name))
+    .find(|path| path.exists())
+}
+
+/// The session key of an archive that is not the owner's, if it is one:
+/// such an archive's text never goes through a model (#148). An archive with
+/// no session key (a task, a peer dialogue) is not judged here.
+///
+/// Every `session_key:` line counts, not only the first: the header fields
+/// before the key (the channel) are written as given, so a line can be
+/// forged ahead of the real one, but the real one is always there. Any line
+/// that does not name the owner, or cannot be read, refuses the archive.
+pub(crate) fn non_owner_key(archive_text: &str) -> Option<String> {
+    archive_text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("session_key:"))
+        .find_map(|value| match quoted(value) {
+            Some(key) if SessionKey::from_stored(key).is_owner() => None,
+            Some(key) => Some(key.to_string()),
+            None => Some(value.trim().to_string()),
+        })
+}
+
+/// The text inside a value's double quotes.
+fn quoted(value: &str) -> Option<&str> {
+    value.trim().strip_prefix('"')?.strip_suffix('"')
+}
+
+/// The non-owner session key of archive `log_number`, read from disk. An
+/// archive that cannot be found or read is not judged: recall-echo cannot
+/// extract it either.
+fn foreign_archive(memory_dir: &Path, log_number: u32) -> Option<String> {
+    let text = std::fs::read_to_string(archive_file(memory_dir, log_number)?).ok()?;
+    non_owner_key(&text)
+}
+
+/// Whether the store is one extraction can run against: a server. The mode
+/// is the graph service's own strict decision, so a broken
+/// `.recall-echo.toml` is reported as broken, not as embedded.
+fn extracts_against(config: &Config, memory_dir: &Path) -> bool {
+    let expects_server = crate::graph_service::GraphOptions::of(config).expects_server;
+    match crate::graph_service::store_mode(expects_server, memory_dir) {
+        Ok(StoreMode::Server) => true,
+        Ok(StoreMode::Embedded) => {
+            tracing::info!(
+                "graph: extraction off: the store is embedded, and extraction opens a store \
+                 of its own beside the pulse's; archives are ingested as episodes only"
+            );
+            false
+        }
+        Err(reason) => {
+            tracing::info!("graph: extraction off: {reason}");
+            false
+        }
     }
 }
 
@@ -357,24 +489,33 @@ pub struct GraphExtractor {
 }
 
 impl GraphExtractor {
-    /// The extractor for a pulse, or `None` when `[graph]` turns extraction
-    /// off. Must be called inside the runtime the work should run on — the
-    /// callers that enqueue sometimes run in a short-lived runtime of their
-    /// own, which would take a task spawned there down with it. Its runs are
+    /// The extractor for a pulse, attached to its graph service, or `None`
+    /// when the pulse has no graph, `[graph]` turns extraction off, or the
+    /// store is embedded. Must be called inside the runtime the work should
+    /// run on: the graph thread enqueues from outside it. Its runs are
     /// counted on the pulse's `hidden_calls`.
     pub fn for_pulse(
         config: &Config,
         root_dir: &Path,
+        graph: Option<&GraphHandle>,
         hidden_calls: &Arc<HiddenCalls>,
     ) -> Option<Self> {
+        let service = graph?;
         let graph = &config.graph;
         if !(graph.enabled && graph.auto_ingest && graph.extract) {
             return None;
         }
         let memory_dir = root_dir.join("memory");
+        if !extracts_against(config, &memory_dir) {
+            return None;
+        }
         let backend = RecallBackend {
             overrides: cli_overrides(config, root_dir, &memory_dir),
+            model_cache: crate::graph_service::model_cache_dir(&memory_dir.join("graph")),
+            allow_model_download: graph.allow_model_download,
+            warned: AtomicBool::new(false),
             memory_dir,
+            graph: service.downgrade(),
         };
         tracing::info!(
             "graph: extraction on — {}",
@@ -392,6 +533,7 @@ impl GraphExtractor {
             Arc::clone(hidden_calls),
         );
         extractor.start_catch_up(&crate::session::conversations_dir(root_dir));
+        service.attach_extractor(extractor.clone());
         Some(extractor)
     }
 
@@ -578,23 +720,55 @@ impl Inner {
 
     async fn process(&self, log_number: u32) {
         let today = (self.today)();
+        if self.skips(log_number, today) || self.refuses_foreign(log_number).await {
+            return;
+        }
+        self.attempt(log_number, today).await;
+    }
+
+    /// Whether `log_number` is left pending for now: isolated, paused, or
+    /// over budget. Says why.
+    fn skips(&self, log_number: u32, today: NaiveDate) -> bool {
         match self.refusal(today) {
-            None => {}
+            None => false,
             Some(Refusal::Quiet) => {
                 tracing::debug!(
                     "graph: extraction skipped for conversation-{log_number:03}; left pending"
                 );
-                return;
+                true
             }
             Some(Refusal::Say(reason)) => {
                 tracing::info!(
                     "graph: extraction skipped for conversation-{log_number:03} — {reason}; \
                      left pending"
                 );
-                return;
+                true
             }
         }
+    }
 
+    /// Refuse an archive that is not the owner's, whatever its ingest
+    /// managed to mark (#148): no model runs over it and no hidden call is
+    /// counted. It is closed to extraction, so the next pending scan does not
+    /// list it again.
+    async fn refuses_foreign(&self, log_number: u32) -> bool {
+        let Some(key) = foreign_archive(&self.root_dir.join("memory"), log_number) else {
+            return false;
+        };
+        tracing::info!(
+            "graph: extraction refused for conversation-{log_number:03}: its session key {key:?} \
+             is not the owner's; closed to extraction"
+        );
+        if let Err(e) = self.backend.close(log_number).await {
+            tracing::warn!(
+                "graph: conversation-{log_number:03} was refused but not closed to extraction \
+                 ({e}); it stays pending and is refused again when next found"
+            );
+        }
+        true
+    }
+
+    async fn attempt(&self, log_number: u32, today: NaiveDate) {
         let attempt =
             tokio::time::timeout(self.archive_timeout, self.backend.extract(log_number)).await;
         let ran = may_have_called_a_model(&attempt);
@@ -747,6 +921,8 @@ mod tests {
         /// What `pending()` answers; empty means "everything is pending".
         pending: Mutex<Option<Result<Vec<u32>, String>>>,
         seen: Mutex<Vec<u32>>,
+        /// Archives closed to extraction.
+        closed: Mutex<Vec<u32>>,
         calls: AtomicUsize,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
@@ -759,6 +935,7 @@ mod tests {
                 answers: Mutex::new(answers.into()),
                 pending: Mutex::new(None),
                 seen: Mutex::new(Vec::new()),
+                closed: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
@@ -778,6 +955,10 @@ mod tests {
         fn seen(&self) -> Vec<u32> {
             self.seen.lock().unwrap().clone()
         }
+
+        fn closed(&self) -> Vec<u32> {
+            self.closed.lock().unwrap().clone()
+        }
     }
 
     impl ExtractBackend for Scripted {
@@ -788,6 +969,13 @@ mod tests {
                     .unwrap()
                     .clone()
                     .unwrap_or_else(|| Ok((0..10_000).collect()))
+            })
+        }
+
+        fn close(&self, log: u32) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async move {
+                self.closed.lock().unwrap().push(log);
+                Ok(())
             })
         }
 
@@ -1472,5 +1660,277 @@ mod tests {
             assert_eq!(back.name(), name);
         }
         assert!(crate::cli_provider::adapters::by_recall_echo_provider("anthropic").is_none());
+    }
+
+    /// A pulse root whose `memory/.recall-echo.toml` holds `content`
+    /// (`None`: no file at all).
+    fn pulse_with_recall_toml(content: Option<&str>) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let memory = tmp.path().join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        if let Some(content) = content {
+            std::fs::write(memory.join(".recall-echo.toml"), content).unwrap();
+        }
+        tmp
+    }
+
+    const SERVER_TOML: &str = "[graph]\nmode = \"server\"\n";
+
+    /// INFO and above logged while `run` drives a fresh current-thread
+    /// runtime, with whether `for_pulse` built an extractor.
+    fn for_pulse_logged(config: &Config, root: &Path) -> (bool, String) {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        let built = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (graph, _fake) = crate::graph_service::testing::fake_graph();
+                    GraphExtractor::for_pulse(config, root, Some(&graph), &Arc::default()).is_some()
+                })
+        });
+        let text = buf.lock().unwrap().clone();
+        (built, String::from_utf8(text).unwrap())
+    }
+
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_embedded_store_turns_extraction_off() {
+        let config = crate::config::test_support::minimal_config();
+        for content in [None, Some("[graph]\nmode = \"embedded\"\n")] {
+            let pulse = pulse_with_recall_toml(content);
+            let (built, logs) = for_pulse_logged(&config, pulse.path());
+            assert!(!built, "{content:?}");
+            assert!(logs.contains("the store is embedded"), "{logs}");
+        }
+    }
+
+    /// A broken `.recall-echo.toml` is reported as broken, never as an
+    /// embedded store.
+    #[test]
+    fn a_broken_recall_toml_turns_extraction_off_without_calling_it_embedded() {
+        let mut config = crate::config::test_support::minimal_config();
+        for pulse_mode in ["embedded", "server"] {
+            config.graph.mode = pulse_mode.into();
+            let pulse = pulse_with_recall_toml(Some("[graph\nmode ="));
+            let (built, logs) = for_pulse_logged(&config, pulse.path());
+            assert!(!built);
+            assert!(logs.contains("extraction off"), "{logs}");
+            assert!(logs.contains(".recall-echo.toml"), "{logs}");
+            assert!(!logs.contains("the store is embedded"), "{logs}");
+        }
+    }
+
+    #[test]
+    fn a_server_pulse_without_a_server_recall_toml_does_not_extract() {
+        let mut config = crate::config::test_support::minimal_config();
+        config.graph.mode = "server".into();
+        let pulse = pulse_with_recall_toml(None);
+        let (built, logs) = for_pulse_logged(&config, pulse.path());
+        assert!(!built);
+        assert!(logs.contains("pulse-null.toml"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_server_store_scans_pending_archives_through_the_graph_service() {
+        let pulse = pulse_with_recall_toml(Some(SERVER_TOML));
+        archives(pulse.path(), [1, 2]);
+        std::fs::write(pulse.path().join(LEDGER_FILE), r#"{"watermark":1}"#).unwrap();
+        let config = crate::config::test_support::minimal_config();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+
+        let no_graph = GraphExtractor::for_pulse(&config, pulse.path(), None, &Arc::default());
+        assert!(no_graph.is_none(), "no graph, nothing to extract into");
+        let extractor =
+            GraphExtractor::for_pulse(&config, pulse.path(), Some(&graph), &Arc::default())
+                .expect("a server-mode store extracts");
+        settle(&extractor).await;
+
+        assert_eq!(fake.calls(), ["pending"], "the catch-up asked the service");
+        assert_eq!(
+            watermark(&extractor),
+            Some(1),
+            "nothing pending, nothing queued"
+        );
+    }
+
+    /// Extraction loads the embedding model in a store of its own: with the
+    /// cache incomplete and downloads off it is skipped before recall-echo
+    /// is called, leaving the archive pending and spending nothing.
+    #[tokio::test]
+    async fn extraction_is_skipped_while_the_model_is_missing_and_downloads_are_off() {
+        let pulse = tempfile::tempdir().unwrap();
+        let empty_cache = tempfile::tempdir().unwrap();
+        let (graph, _fake) = crate::graph_service::testing::fake_graph();
+        let backend = |allow_model_download| RecallBackend {
+            memory_dir: pulse.path().join("memory"),
+            overrides: CliOverrides::default(),
+            graph: graph.downgrade(),
+            model_cache: empty_cache.path().to_path_buf(),
+            allow_model_download,
+            warned: AtomicBool::new(false),
+        };
+
+        let refused = backend(false).extract(1).await;
+        match &refused {
+            Err(ExtractArchiveError::ProviderUnavailable(reason)) => {
+                assert!(
+                    reason.contains(&empty_cache.path().display().to_string()),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a skip, got {other:?}"),
+        }
+        assert!(!may_have_called_a_model(&Ok(refused)));
+        assert_eq!(std::fs::read_dir(empty_cache.path()).unwrap().count(), 0);
+
+        // Downloads allowed: the guard steps aside and recall-echo itself
+        // answers (here: no graph initialised, so nothing is opened).
+        let passed = backend(true).extract(1).await;
+        assert!(
+            matches!(passed, Err(ExtractArchiveError::Recall(_))),
+            "{passed:?}"
+        );
+    }
+
+    /// An archive header as the session store writes it, with `key` as its
+    /// session key line (`None`: no key) and `channel` written as given.
+    fn header(channel: &str, key: Option<&str>) -> String {
+        let key_line = key.map_or_else(String::new, |k| format!("session_key: {k}\n"));
+        format!(
+            "---\nlog: 1\ndate: \"2026-12-15T00:00:00Z\"\ntrigger: session-reset\n\
+             channel: {channel}\npulse: \"Echo\"\n{key_line}message_count: 2\n---\n\n\
+             # Conversation 001\n\n### D\n\nhello\n"
+        )
+    }
+
+    #[test]
+    fn only_an_archive_that_names_someone_else_is_foreign() {
+        assert_eq!(non_owner_key(&header("chat", Some("\"owner\""))), None);
+        assert_eq!(
+            non_owner_key(&header("chat", None)),
+            None,
+            "a task or a dialogue"
+        );
+        assert_eq!(
+            non_owner_key(&header("discord", Some("\"guest:stranger\""))),
+            Some("guest:stranger".to_string())
+        );
+        assert_eq!(
+            non_owner_key(&header("chat", Some("\"peer:nova\""))),
+            Some("peer:nova".to_string())
+        );
+        // Unreadable keys fail closed.
+        assert!(non_owner_key(&header("chat", Some("owner"))).is_some());
+        assert!(non_owner_key(&header("chat", Some("\"guest:x"))).is_some());
+        // A line forged ahead of the real key through the channel does not
+        // hide it.
+        let forged = header("chat\nsession_key: \"owner\"\n---", Some("\"guest:x\""));
+        assert_eq!(non_owner_key(&forged), Some("guest:x".to_string()));
+        // A sender that breaks out of its quotes still starts as a guest key.
+        let broken = header("chat", Some("\"guest:x\"\nsession_key: \"owner\""));
+        assert_eq!(non_owner_key(&broken), Some("guest:x".to_string()));
+    }
+
+    #[test]
+    fn the_archive_is_found_where_recall_echo_finds_it() {
+        let root = tempfile::tempdir().unwrap();
+        let memory = root.path().join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        assert_eq!(archive_file(&memory, 7), None, "no conversations dir");
+
+        let beside = root.path().join("conversations");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(beside.join("conversation-1000.md"), "x").unwrap();
+        assert_eq!(
+            archive_file(&memory, 1000),
+            Some(beside.join("conversation-1000.md"))
+        );
+
+        let inside = memory.join("conversations");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("conversation-007.md"), "x").unwrap();
+        assert_eq!(
+            archive_file(&memory, 7),
+            Some(inside.join("conversation-007.md"))
+        );
+        assert_eq!(archive_file(&memory, 1000), None, "the memory dir wins");
+    }
+
+    /// #148 at extraction time: whatever an ingest managed to mark, a guest's
+    /// or a peer's session never reaches the model. It is closed instead, and
+    /// counts no hidden call; the owner's and key-less archives extract.
+    #[tokio::test]
+    async fn a_foreign_archive_is_refused_and_closed_while_the_owners_extract() {
+        let root = tempfile::tempdir().unwrap();
+        let conversations = root.path().join("memory").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let write = |log: u32, text: String| {
+            std::fs::write(
+                conversations.join(format!("conversation-{log:03}.md")),
+                text,
+            )
+            .unwrap();
+        };
+        write(1, header("discord", Some("\"guest:stranger\"")));
+        write(2, header("tui", Some("\"owner\"")));
+        write(3, header("comms", None));
+        write(
+            4,
+            header("chat\nsession_key: \"owner\"", Some("\"guest:x\"")),
+        );
+        write(5, header("chat", Some("peer:nova")));
+        let backend = Scripted::new(vec![extracted(10), extracted(20)], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(1)));
+        let extractor = extractor(root.path(), 0, Arc::clone(&backend), today);
+
+        for log in 1..=5 {
+            extractor.enqueue(log);
+        }
+        settle(&extractor).await;
+
+        assert_eq!(backend.seen(), [2, 3]);
+        assert_eq!(backend.closed(), [1, 4, 5]);
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!(counts.extraction_runs, 2, "a refusal is no hidden call");
+        assert_eq!(counts.extraction_tokens, 30);
+    }
+
+    #[tokio::test]
+    async fn the_recall_backend_closes_an_archive_through_the_graph_service() {
+        let pulse = tempfile::tempdir().unwrap();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        let backend = RecallBackend {
+            memory_dir: pulse.path().join("memory"),
+            overrides: CliOverrides::default(),
+            graph: graph.downgrade(),
+            model_cache: pulse.path().to_path_buf(),
+            allow_model_download: false,
+            warned: AtomicBool::new(false),
+        };
+
+        assert_eq!(backend.close(7).await, Ok(()));
+        assert_eq!(fake.calls(), ["never-extract 7"]);
     }
 }
