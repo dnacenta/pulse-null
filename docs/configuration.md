@@ -154,20 +154,39 @@ User message: …
 Episodes go best first: score, then log number (oldest first, none last), then episode
 id, so the same graph and message give the same block. Whole lines are added while the
 block, header and footer included, stays within `context_max_tokens` × 4 bytes; a first
-episode longer than that is cut to fit. Nothing recalled, no block.
+episode longer than that is cut to fit and ends in `…` (no block if not one character of
+it fits). Nothing recalled, no block. Inside an episode, the user message's framing
+markers, in any case and spacing, are defused (brackets become parentheses, the colon
+goes): the block's own header and footer, `[Recent channel activity]` and
+`[End channel activity]`, `[SECURITY WARNING:` and `User message:`.
 
 The block goes to the provider for that turn only: every round of the turn's tool loop
-gets it, and the session, the WAL, archives, compaction and the graph keep the message
-without it. The refusal fallback runs without it. Recall makes no model call.
+gets it, and pulse-null keeps the message without it in the session, the WAL, its own
+archives, compaction and the graph. The refusal fallback runs without it. Recall makes
+no model call.
+
+The agent CLI behind `provider = "cli"` may keep a copy of its own. With
+`adapter = "claude"` and `adapter = "codex"` it runs without saving transcripts. With
+`adapter = "grok"` it always saves every prompt in `~/.grok/sessions`, block included,
+and the pulse's `memory/.recall-echo.toml` lists `grok` as a `[capture]` source: a
+recall-echo capture run (`recall-echo serve` sweeping, or `recall-echo ingest`) would
+archive the block and feed it back into the graph, where it is recalled again. With
+`context_injection` on, such a pulse says so once at boot (also when that file cannot
+be read). Turn `[capture]` off there, or leave `grok` out of its `sources`, before
+turning recall on for it.
 
 A turn waits for recall at most 2 s, queueing included, and never for room in the graph
 queue: a busy graph (a boot catch-up, queued ingests, an embedding) or a full queue costs
-the turn its block, not its reply. The first miss is one WARN, and the next miss is
-quiet until recall answers in time again. A reset's archive is queued before the turn's
-recall, so it is in the graph when the graph gets to it within the deadline. Recall is
-skipped while the pulse is isolated, on voice calls, and while `enabled` is off. Like
-every graph request that embeds, it needs the embedding model cached (see
-`allow_model_download`).
+the turn its block, not its reply. A pulse has one recall in the graph queue at most; a
+turn that asks while another's is still there gets no block at once, so turns that gave
+up cannot fill the queue and push out an archive's ingest. The first miss is one WARN,
+and the next miss is quiet until recall answers in time again. Each recall logs
+`[recall] items=N tokens≈T elapsed_ms=M` at INFO, counting what the provider got. A
+reset's archive is queued before the turn's recall, so it is in the graph when the graph
+gets to it within the deadline. Recall is skipped while the pulse is isolated, on voice
+calls and any turn on the `voice` channel, for a guest message the injection scan flags,
+and while `enabled` is off. Like every graph request that embeds, it needs the embedding
+model cached (see `allow_model_download`).
 
 ## Environment
 

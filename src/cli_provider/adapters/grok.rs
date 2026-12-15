@@ -356,6 +356,11 @@ impl AgentIntegration for Grok {
         "grok"
     }
 
+    /// No flag turns grok's session store off (see the module docs).
+    fn kept_transcripts(&self) -> Option<&'static str> {
+        Some("~/.grok/sessions")
+    }
+
     fn instruction_file(&self) -> &'static str {
         "AGENTS.md"
     }
@@ -817,6 +822,7 @@ mod tests {
         let integration = adapter.integration();
         assert_eq!(integration.recall_echo_provider(), "grok");
         assert_eq!(integration.instruction_file(), "AGENTS.md");
+        assert_eq!(integration.kept_transcripts(), Some("~/.grok/sessions"));
     }
 
     #[test]

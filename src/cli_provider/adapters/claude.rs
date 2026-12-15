@@ -880,6 +880,11 @@ mod tests {
     fn integration_facts() {
         assert_eq!(Claude.integration().recall_echo_provider(), "claude-code");
         assert_eq!(Claude.integration().instruction_file(), "CLAUDE.md");
+        assert_eq!(
+            Claude.integration().kept_transcripts(),
+            None,
+            "run with --no-session-persistence"
+        );
         assert_eq!(Claude.name(), "claude");
         assert_eq!(Claude.env_remove(), ["CLAUDECODE"]);
         assert_eq!(Claude.output_mode(false), OutputMode::SingleJson);

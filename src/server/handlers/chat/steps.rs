@@ -398,30 +398,75 @@ fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) {
 const RECALL_LIMIT: usize = 8;
 
 /// Whether this turn recalls: `[graph]` on with `context_injection`, the
-/// turn neither isolated nor a voice call, and the owner's unless
-/// `context_injection_guests` lets guests and peers in too.
-fn recalls(turn: &TurnScope<'_>) -> bool {
+/// turn neither isolated, nor a voice call, nor on the voice channel, and
+/// the owner's unless `context_injection_guests` lets guests and peers in
+/// too. A guest message the injection scan flagged never recalls.
+fn recalls(turn: &TurnScope<'_>, message: &UserMessage<'_>) -> bool {
     let graph = &turn.state.config.graph;
     graph.enabled
         && graph.context_injection
         && !turn.isolated
         && !turn.is_call
+        && !turn.is_voice
+        && !message.injection_warning
         && (turn.key.is_owner() || graph.context_injection_guests)
 }
 
-/// The recalled-memory block for this turn, or `None`: recall is off for
-/// it, found nothing, or did not answer within its deadline. Runs after a
-/// reset, so the archive that reset queued is ingested first when the graph
-/// gets to it in time. Makes no model call.
-pub(super) async fn recall_block(turn: &TurnScope<'_>) -> Option<RecallBlock> {
-    let recall = turn.state.recall.as_ref().filter(|_| recalls(turn))?;
+/// What a turn's recall found, and how long asking took.
+pub(super) struct Recall {
+    block: Option<RecallBlock>,
+    elapsed: std::time::Duration,
+}
+
+/// This turn's recall, or `None` when recall is off for it. The block is
+/// `None` when recall found nothing or did not answer within its deadline.
+/// Runs after a reset, so the archive that reset queued is ingested first
+/// when the graph gets to it in time. Makes no model call.
+pub(super) async fn recall(turn: &TurnScope<'_>, message: &UserMessage<'_>) -> Option<Recall> {
+    let recall = turn
+        .state
+        .recall
+        .as_ref()
+        .filter(|_| recalls(turn, message))?;
+    let asked = std::time::Instant::now();
     let found = recall
         .episodes(turn.req.message.clone(), RECALL_LIMIT)
         .await;
-    let block = render_recall_block(&found, turn.state.config.graph.context_max_tokens);
-    let (items, tokens) = block.as_ref().map_or((0, 0), |b| (b.items, b.tokens()));
-    tracing::info!("[recall] items={items} tokens≈{tokens}");
-    block
+    Some(Recall {
+        block: render_recall_block(&found, turn.state.config.graph.context_max_tokens),
+        elapsed: asked.elapsed(),
+    })
+}
+
+impl Recall {
+    /// `inner` sending the turn's user message with the block, when there
+    /// is one and the trunk still ends with that message as `message` keeps
+    /// it. Logs what the provider actually gets.
+    pub(super) fn attach<'a>(
+        self,
+        inner: &'a dyn StreamingProvider,
+        trunk: &[Message],
+        message: &UserMessage<'_>,
+    ) -> Option<Recalling<'a>> {
+        let recalling = self.block.as_ref().and_then(|block| {
+            let attached =
+                Recalling::last_user(inner, trunk, &message.plain(), message.recalling(block));
+            if attached.is_none() {
+                tracing::debug!("[recall] block dropped: the trunk no longer ends with this turn");
+            }
+            attached
+        });
+        let (items, tokens) = self
+            .block
+            .as_ref()
+            .filter(|_| recalling.is_some())
+            .map_or((0, 0), |block| (block.items, block.tokens()));
+        tracing::info!(
+            "[recall] items={items} tokens≈{tokens} elapsed_ms={}",
+            self.elapsed.as_millis()
+        );
+        recalling
+    }
 }
 
 /// Push the user message onto the in-memory trunk so compaction and the

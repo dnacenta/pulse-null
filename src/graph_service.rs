@@ -29,6 +29,9 @@
 //!   waits for recall at most [`RECALL_DEADLINE`] in all ([`TurnRecall`]); a
 //!   recall whose caller stopped waiting is dropped unserved. Every other
 //!   request waits for room and for its answer.
+//! - **One recall at a time.** A pulse has one recall in the queue at most;
+//!   another asked meanwhile is [`GraphServiceError::Busy`] at once. Recalls
+//!   whose turns gave up cannot fill the queue and push out an ingest.
 //! - **Deadlines.** An operation gets 30 s (ingest, the syncs and opening the
 //!   store get 300 s). One that runs past it is answered with a timeout, and
 //!   the store is dropped and reopened on the next request; so is a store
@@ -186,8 +189,9 @@ pub enum GraphServiceError {
     /// (said once at WARN).
     #[error("the graph service has stopped")]
     Stopped,
-    /// The queue was full and the caller does not wait for room.
-    #[error("the graph queue is full")]
+    /// No room, and the caller does not wait for it: the queue is full, or
+    /// (for a recall) another recall is still in it. Nothing logs it.
+    #[error("the graph is busy: its queue is full, or a recall is still waiting in it")]
     Busy,
 }
 
@@ -196,7 +200,7 @@ impl GraphServiceError {
     /// it at debug, so an outage is not a WARN per request.
     #[must_use]
     pub fn is_reported(&self) -> bool {
-        !matches!(self, Self::Failed(_))
+        !matches!(self, Self::Failed(_) | Self::Busy)
     }
 }
 
@@ -307,6 +311,8 @@ enum Call {
         query: String,
         limit: usize,
         reply: Reply<Vec<Recalled>>,
+        /// Held while the recall is queued or served.
+        lane: RecallLane,
     },
     Stats {
         reply: Reply<GraphCounts>,
@@ -418,6 +424,23 @@ impl GraphOptions {
     }
 }
 
+/// The pulse's one place for a recall in the queue, taken until the request
+/// leaves it: served, dropped unserved, or never queued.
+struct RecallLane(Arc<AtomicBool>);
+
+impl RecallLane {
+    /// The lane, unless a recall holds it.
+    fn take(lane: &Arc<AtomicBool>) -> Option<Self> {
+        (!lane.swap(true, Ordering::SeqCst)).then(|| Self(Arc::clone(lane)))
+    }
+}
+
+impl Drop for RecallLane {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A pulse's way into its graph. Cheap to clone; the service thread ends
 /// once every handle is gone.
 #[derive(Clone)]
@@ -426,6 +449,8 @@ pub struct GraphHandle {
     extraction: ExtractionQueue,
     health: Arc<Health>,
     ledger: Option<Arc<IngestLedger>>,
+    /// Set while a recall is queued or served; shared by every clone.
+    recall_lane: Arc<AtomicBool>,
 }
 
 /// A handle that does not keep the service alive, for the extractor: the
@@ -519,6 +544,7 @@ impl GraphHandle {
             extraction,
             health,
             ledger,
+            recall_lane: Arc::default(),
         }
     }
 
@@ -592,16 +618,19 @@ impl GraphHandle {
     }
 
     /// The `limit` episodes closest to `query`. Never waits for room: a full
-    /// queue is [`GraphServiceError::Busy`] at once.
+    /// queue, or another recall still in it, is [`GraphServiceError::Busy`]
+    /// at once.
     pub async fn recall_episodes(
         &self,
         query: String,
         limit: usize,
     ) -> Result<Vec<Recalled>, GraphServiceError> {
+        let lane = RecallLane::take(&self.recall_lane).ok_or(GraphServiceError::Busy)?;
         ask_now(&self.requests, &self.health, |reply| Call::RecallEpisodes {
             query,
             limit,
             reply,
+            lane,
         })
         .await
     }
@@ -1171,6 +1200,7 @@ impl<O: Opener> Service<O> {
                 query,
                 limit,
                 reply,
+                lane,
             } => {
                 // Its turn went on without it: embedding the query now
                 // would only delay what is queued behind.
@@ -1183,6 +1213,9 @@ impl<O: Opener> Service<O> {
                         Box::pin(store.episodes_like(query, limit))
                     })
                     .await;
+                // Free before answering, so the caller's next recall finds
+                // the lane open.
+                drop(lane);
                 let _ = reply.send(result);
             }
             Call::Stats { reply } => {
@@ -1943,6 +1976,7 @@ pub(crate) mod testing {
             extraction: ExtractionQueue::default(),
             health,
             ledger: None,
+            recall_lane: Arc::default(),
         }
     }
 }
@@ -2847,6 +2881,53 @@ mod tests {
         held.await.unwrap().unwrap();
         graph.stats().await.unwrap();
         assert!(!fake.calls().iter().any(|c| c.starts_with("recall")));
+    }
+
+    /// A recall given up on keeps its place until the graph thread reaches
+    /// it; meanwhile every other recall is Busy at once, so turns that give
+    /// up cannot fill the queue. The lane opens again once it is passed.
+    #[tokio::test]
+    async fn a_pulse_has_one_recall_in_the_queue_at_most() {
+        let (graph, fake) = fake_graph();
+        fake.hold_stats();
+        let held = tokio::spawn({
+            let graph = graph.clone();
+            async move { graph.stats().await }
+        });
+        fake.stats_started().await;
+
+        let first = tokio::time::timeout(
+            Duration::from_millis(50),
+            graph.recall_episodes("given up".into(), 8),
+        )
+        .await;
+        assert!(first.is_err(), "the held graph cannot answer");
+        for _ in 0..3 {
+            let asked = Instant::now();
+            let another = graph.recall_episodes("meanwhile".into(), 8).await;
+            assert_eq!(another, Err(GraphServiceError::Busy));
+            assert!(asked.elapsed() < Duration::from_secs(1));
+        }
+
+        fake.release();
+        held.await.unwrap().unwrap();
+        graph.stats().await.unwrap();
+        assert_eq!(
+            graph.recall_episodes("after".into(), 8).await,
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            fake.calls(),
+            ["stats", "stats", "recall after"],
+            "the recall given up on was passed over unserved"
+        );
+    }
+
+    #[test]
+    fn busy_is_not_an_error_the_service_logged() {
+        assert!(!GraphServiceError::Busy.is_reported());
+        assert!(!GraphServiceError::Failed("x".into()).is_reported());
+        assert!(GraphServiceError::Stopped.is_reported());
     }
 
     /// The deadline holds while the graph thread is busy with another

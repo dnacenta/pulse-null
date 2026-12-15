@@ -395,21 +395,19 @@ async fn run_resolved_turn(
     steps::maybe_reset_session(&turn, &mut session.data);
     // After the reset, so the archive it queued is ahead in the graph's
     // queue; at most the recall deadline.
-    let recalled = steps::recall_block(&turn).await;
+    let recall = steps::recall(&turn, &user_message).await;
 
-    let plain = user_message.plain();
-    let user_content = MessageContent::Text(plain.clone());
+    let user_content = MessageContent::Text(user_message.plain());
     steps::push_user_turn(&mut session, &turn, &user_content);
     steps::compact_context(&turn, &mut session.data).await;
     session.rearm_at_last_user();
     // The block reaches the provider in this turn's user message only; the
-    // trunk, and so the WAL, the archive and compaction, keep `plain`.
-    let recalling = recalled.and_then(|block| {
-        steps::Recalling::last_user(
+    // trunk, and so the WAL, the archive and compaction, keep it plain.
+    let recalling = recall.and_then(|recall| {
+        recall.attach(
             state.provider.as_ref(),
             &session.data.messages,
-            &plain,
-            user_message.recalling(&block),
+            &user_message,
         )
     });
     let provider: &dyn StreamingProvider = match &recalling {
