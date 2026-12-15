@@ -9,16 +9,18 @@
 //! Similarity is cosine distance over recall-echo's embedding path
 //! (fastembed, BGE-Small-EN-v1.5, 384 dimensions) — the same model the
 //! knowledge graph indexes episodes with, so "semantically matches" means
-//! here exactly what it means in memory retrieval. The model cache is shared
-//! with the graph's, so the first candidate on a machine that has already
-//! ingested an episode pays nothing.
+//! here exactly what it means in memory retrieval. The model cache is the
+//! graph's own — the same directory, `RECALL_ECHO_MODELS_DIR` and `HF_HOME`
+//! included — so the first candidate on a machine that has already ingested
+//! an episode pays nothing.
 //!
-//! Loading the ONNX runtime is slow and can fail (no cache, no network on
-//! first ever use). Both are handled the same way: an `Err` from
+//! Loading the ONNX runtime is slow and can fail (no cache, and no network
+//! or `HF_HUB_OFFLINE` set, on first ever use). Both are handled the same
+//! way: an `Err` from
 //! [`NoveltyIndex::max_similarity`] means novelty is *unknown*, and the gate
 //! reads unknown as a rejection. Under-firing is the recoverable direction.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use recall_echo::graph::embed::{Embedder, LazyEmbedder};
 
@@ -52,9 +54,15 @@ impl EmbeddingNovelty {
     #[must_use]
     pub fn new(root_dir: &Path) -> Self {
         Self {
-            embedder: LazyEmbedder::new(&root_dir.join("memory").join("graph").join("models")),
+            embedder: LazyEmbedder::new(&models_dir(root_dir)),
         }
     }
+}
+
+/// The model directory the pulse's graph embeds with, so novelty never keeps
+/// a second copy of the model.
+fn models_dir(root_dir: &Path) -> PathBuf {
+    recall_echo::graph::embed::models_dir(&root_dir.join("memory").join("graph"))
 }
 
 impl NoveltyIndex for EmbeddingNovelty {
@@ -238,6 +246,33 @@ Body text that is not a heading.
         let tmp = TempDir::new().unwrap();
         let novelty = EmbeddingNovelty::new(tmp.path());
         assert_eq!(novelty.max_similarity("anything", &[]).unwrap(), 0.0);
+    }
+
+    /// Novelty reads the model from the directory the graph embeds with:
+    /// the graph's own `models/` by default, the shared directory when one
+    /// is set. Paths only; no model is loaded.
+    #[test]
+    fn novelty_models_dir_is_the_graphs() {
+        if !crate::process_state::isolated_test("novelty_models_dir_is_the_graphs") {
+            return;
+        }
+        // Alone in this process: changing the variable races no other test.
+        let root = Path::new("/srv/pulse");
+        let graph = root.join("memory").join("graph");
+
+        std::env::remove_var("RECALL_ECHO_MODELS_DIR");
+        assert_eq!(models_dir(root), graph.join("models"));
+        assert_eq!(
+            models_dir(root),
+            recall_echo::graph::embed::models_dir(&graph)
+        );
+
+        std::env::set_var("RECALL_ECHO_MODELS_DIR", "/srv/models");
+        assert_eq!(models_dir(root), PathBuf::from("/srv/models"));
+        assert_eq!(
+            models_dir(root),
+            recall_echo::graph::embed::models_dir(&graph)
+        );
     }
 
     #[test]

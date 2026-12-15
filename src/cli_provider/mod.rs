@@ -212,10 +212,11 @@ impl CliProvider {
     }
 }
 
-/// Environment every CLI may see: locale, paths, proxies, terminal. Vendor
-/// credentials are not on this list — each adapter names the prefixes its
-/// own CLI needs, and nothing else the daemon was started with leaks into a
-/// child.
+/// Environment every CLI may see: locale, paths, proxies, terminal, and where
+/// recall-echo finds its embedding model and whether it may download one.
+/// Vendor credentials are not on this list — each adapter names the prefixes
+/// its own CLI needs, and nothing else the daemon was started with leaks into
+/// a child.
 const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -242,6 +243,9 @@ const BASE_ENV: &[&str] = &[
     "https_proxy",
     "no_proxy",
     "RUST_LOG",
+    "RECALL_ECHO_MODELS_DIR",
+    "HF_HOME",
+    "HF_HUB_OFFLINE",
 ];
 
 /// Does the daemon environment variable `key` pass to a child of `adapter`?

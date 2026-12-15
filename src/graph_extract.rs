@@ -674,6 +674,7 @@ fn may_have_called_a_model(attempt: &Result<ExtractResult, tokio::time::error::E
         | Ok(Err(ExtractArchiveError::ProviderUnavailable(_))) => false,
         Ok(Ok(ExtractOutcome::Extracted(_)))
         | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
+        | Ok(Err(ExtractArchiveError::WindowsPending { .. }))
         | Ok(Err(ExtractArchiveError::Recall(_)))
         | Err(_) => true,
     }
@@ -821,6 +822,15 @@ mod tests {
             chunks: 1,
             first: "claude exited 1: (stdout) Not logged in".into(),
             tokens: 10,
+        })
+    }
+
+    fn window_failed() -> ExtractResult {
+        Err(ExtractArchiveError::WindowsPending {
+            windows: 2,
+            failed: 1,
+            first: "parse failure: no JSON object".into(),
+            tokens: 40,
         })
     }
 
@@ -980,6 +990,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_window_counts_a_run_and_its_spend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(vec![window_failed()], Duration::ZERO);
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 0, Arc::clone(&backend), today);
+        extractor.enqueue(1);
+        settle(&extractor).await;
+
+        assert_eq!(backend.calls(), 1);
+        let counts = extractor.inner.hidden_calls.take();
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 40);
+        assert_eq!(
+            spent(&extractor, day(25)),
+            40,
+            "the failed window is charged"
+        );
+    }
+
+    #[tokio::test]
     async fn a_store_error_after_the_model_counts_a_run() {
         let store =
             recall_echo::error::RecallError::Other("marking archive 1 extracted failed".into());
@@ -1066,6 +1096,39 @@ mod tests {
         settle(&extractor).await;
         assert_eq!(backend.calls(), 3);
         assert_eq!(spent(&extractor, day(25)), 30, "failed calls are charged");
+
+        *today.lock().unwrap() = day(26);
+        extractor.enqueue(7);
+        settle(&extractor).await;
+        assert_eq!(backend.calls(), 4);
+    }
+
+    /// A window that keeps failing pauses extraction like a broken provider.
+    #[tokio::test]
+    async fn repeated_failed_windows_pause_extraction_until_the_next_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Scripted::new(
+            vec![
+                window_failed(),
+                window_failed(),
+                window_failed(),
+                extracted(5),
+            ],
+            Duration::ZERO,
+        );
+        let today = Arc::new(Mutex::new(day(25)));
+        let extractor = extractor(tmp.path(), 0, Arc::clone(&backend), Arc::clone(&today));
+
+        for log in 1..=6 {
+            extractor.enqueue(log);
+        }
+        settle(&extractor).await;
+        assert_eq!(backend.calls(), 3);
+        assert_eq!(
+            spent(&extractor, day(25)),
+            120,
+            "failed windows are charged"
+        );
 
         *today.lock().unwrap() = day(26);
         extractor.enqueue(7);
