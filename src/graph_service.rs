@@ -448,12 +448,19 @@ struct RecallLane(Arc<AtomicUsize>);
 impl RecallLane {
     /// A place, unless [`MAX_RECALLS_IN_FLIGHT`] are taken.
     fn take(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
-        in_flight
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
-                (taken < MAX_RECALLS_IN_FLIGHT).then_some(taken + 1)
-            })
-            .ok()
-            .map(|_| Self(Arc::clone(in_flight)))
+        let mut taken = in_flight.load(Ordering::SeqCst);
+        while taken < MAX_RECALLS_IN_FLIGHT {
+            match in_flight.compare_exchange_weak(
+                taken,
+                taken + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(in_flight))),
+                Err(now) => taken = now,
+            }
+        }
+        None
     }
 }
 
