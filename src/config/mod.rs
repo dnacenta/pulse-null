@@ -1174,12 +1174,15 @@ pub struct GraphConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub test_addr: Option<String>,
-    /// Recall the episodes closest to each owner's `/chat` message and put
-    /// them in a block before it in the current user message, for that
-    /// provider call only. Never stored: the session keeps the message
-    /// without the block. A turn waits for recall at most 2 s.
+    /// Recall the episodes closest to each owner's `/chat` message, from
+    /// the owner's sessions, the pulse's own work and authenticated local
+    /// peers only, and put them in a block before it in the current user
+    /// message, for that provider call only. Never stored: the session
+    /// keeps the message without the block. A turn waits for recall at most
+    /// 2 s.
     pub context_injection: bool,
-    /// Recall for a guest's or a peer's turn too, not only the owner's.
+    /// Recall for a guest's or a peer's turn too, from its own earlier
+    /// sessions only.
     pub context_injection_guests: bool,
     /// Size cap of the recalled-memory block, header and footer included,
     /// in tokens of 4 bytes.

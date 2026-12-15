@@ -278,8 +278,10 @@ pub fn compose_user_message_recalling(
         user_message.push('\n');
     }
     if let Some(context) = channel_context {
+        // What others wrote cannot close this frame, open another or pass
+        // for the message: its markers are defused.
         user_message.push_str("\n[Recent channel activity]\n");
-        user_message.push_str(context);
+        user_message.push_str(&crate::recall_block::defuse_markers(context));
         user_message.push_str("\n[End channel activity]\n");
     }
     if let Some(block) = recalled {

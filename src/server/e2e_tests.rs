@@ -10631,6 +10631,7 @@ mod recall_e2e {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::graph_authors::{ArchiveAuthors, AuthorClass, Authorship};
     use crate::graph_service::testing::{fake_graph, FakeRecall};
     use crate::graph_service::{GraphServiceError, RecallSource, Recalled, TurnRecall};
     use crate::hidden_calls::HiddenCallCounts;
@@ -10672,10 +10673,12 @@ mod recall_e2e {
         }
     }
 
+    /// An episode of the pulse's own archive `log_number`.
     fn episode(score: f64, log_number: i64, id: &str, text: &str) -> Recalled {
         Recalled {
             score,
             log_number: Some(log_number),
+            session_id: crate::graph_authors::archive_label(u32::try_from(log_number).unwrap()),
             id: id.to_string(),
             text: text.to_string(),
         }
@@ -10711,13 +10714,37 @@ mod recall_e2e {
         config
     }
 
-    /// A state whose turns recall from `source` within `deadline`.
+    /// The owner wrote every one of [`episodes`].
+    fn owner_wrote_episodes() -> Vec<(u32, Authorship)> {
+        [3, 5, 12]
+            .into_iter()
+            .map(|log| (log, Authorship::of(AuthorClass::Owner, Some("owner"))))
+            .collect()
+    }
+
+    /// A state whose turns recall from `source` within `deadline`, and
+    /// whose author record says the owner wrote every one of [`episodes`].
     async fn recalling_state(
         dir: &std::path::Path,
         config: Config,
         source: Arc<dyn RecallSource>,
         deadline: Duration,
     ) -> (Arc<AppState>, Sent) {
+        recalling_state_with(dir, config, source, deadline, owner_wrote_episodes()).await
+    }
+
+    /// [`recalling_state`] whose author record holds `authors`.
+    async fn recalling_state_with(
+        dir: &std::path::Path,
+        config: Config,
+        source: Arc<dyn RecallSource>,
+        deadline: Duration,
+        authors: Vec<(u32, Authorship)>,
+    ) -> (Arc<AppState>, Sent) {
+        let record = Arc::new(ArchiveAuthors::open(dir));
+        for (log, authorship) in authors {
+            record.record(log, authorship);
+        }
         let sent = Sent::default();
         let mut state = build_state_boxed_with_config(
             dir.to_path_buf(),
@@ -10728,7 +10755,7 @@ mod recall_e2e {
         .await;
         Arc::get_mut(&mut state)
             .expect("a fresh state has one owner")
-            .recall = Some(TurnRecall::with_deadline(source, deadline));
+            .recall = Some(TurnRecall::with_deadline(source, record, deadline));
         (state, sent)
     }
 
@@ -10766,11 +10793,19 @@ mod recall_e2e {
     /// with no subscriber can be cached as off for every thread, and with
     /// it the WARN another test counts.
     async fn with_warnings<T>(turn: impl std::future::Future<Output = T>) -> (T, String) {
+        with_logs(tracing::Level::WARN, turn).await
+    }
+
+    /// `turn`'s output and the lines it logged at `level` and above.
+    async fn with_logs<T>(
+        level: tracing::Level,
+        turn: impl std::future::Future<Output = T>,
+    ) -> (T, String) {
         use tracing::instrument::WithSubscriber as _;
         let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&buf);
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_ansi(false)
             .without_time()
             .with_target(false)
@@ -10908,21 +10943,185 @@ mod recall_e2e {
             let mut config = injecting();
             config.graph.context_injection_guests = guests;
             let source = Arc::new(FakeRecall::answering(episodes()));
-            let (state, sent) =
-                recalling_state(dir.path(), config, source.clone(), Duration::from_secs(2)).await;
+            let (state, sent) = recalling_state_with(
+                dir.path(),
+                config,
+                source.clone(),
+                Duration::from_secs(2),
+                guest_wrote(&[3]),
+            )
+            .await;
             let app = build_app(Arc::clone(&state));
 
             let (status, body) = post_chat(&app, QUESTION).await;
 
             assert_eq!(status, StatusCode::OK, "{body}");
             let expected = if guests {
-                recalled_question()
+                format!(
+                    "\n{RECALL_HEADER}\n- (conversation-003) Talked about the ninja.\n\
+                     {RECALL_FOOTER}\nUser message: {QUESTION}"
+                )
             } else {
                 plain_question()
             };
             assert_eq!(user_turns(&sent), [expected], "guests = {guests}");
             assert_eq!(source.queries().len(), usize::from(guests));
         }
+    }
+
+    /// The anonymous guest of [`post_chat`] wrote `logs`; someone else wrote
+    /// the rest of [`episodes`]: the owner 12, another guest 5.
+    fn guest_wrote(logs: &[u32]) -> Vec<(u32, Authorship)> {
+        [3, 5, 12]
+            .into_iter()
+            .map(|log| {
+                let authorship = match log {
+                    log if logs.contains(&log) => {
+                        Authorship::of(AuthorClass::Guest, Some("guest:anonymous"))
+                    }
+                    12 => Authorship::of(AuthorClass::Owner, Some("owner")),
+                    _ => Authorship::of(AuthorClass::Guest, Some("guest:someone-else")),
+                };
+                (log, authorship)
+            })
+            .collect()
+    }
+
+    /// Q1: an owner's turn recalls the owner's sessions, the pulse's own
+    /// work and authenticated local peers; never a guest's, a peer's or
+    /// anything untrusted.
+    #[tokio::test]
+    async fn an_owner_turn_recalls_only_owner_task_and_local_peer_episodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let classes = [
+            (1, AuthorClass::Owner, Some("owner")),
+            (2, AuthorClass::Task, None),
+            (3, AuthorClass::LocalPeer, None),
+            (4, AuthorClass::Guest, Some("guest:dee")),
+            (5, AuthorClass::Peer, Some("peer:nova")),
+            (6, AuthorClass::Untrusted, None),
+        ];
+        let authors = classes
+            .iter()
+            .map(|(log, class, key)| (*log, Authorship::of(*class, *key)))
+            .collect();
+        let found = classes
+            .iter()
+            .map(|(log, class, _)| {
+                episode(
+                    0.5,
+                    i64::from(*log),
+                    &format!("e{log}"),
+                    &format!("{class:?} said it"),
+                )
+            })
+            .collect();
+        let source = Arc::new(FakeRecall::answering(found));
+        let (state, sent) = recalling_state_with(
+            dir.path(),
+            injecting(),
+            source,
+            Duration::from_secs(2),
+            authors,
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = format!(
+            "\n{RECALL_HEADER}\n\
+             - (conversation-001) Owner said it\n\
+             - (conversation-002) Task said it\n\
+             - (conversation-003) LocalPeer said it\n\
+             {RECALL_FOOTER}\nUser message: {QUESTION}"
+        );
+        assert_eq!(user_turns(&sent), [expected]);
+    }
+
+    /// Q1 for episodes ingested before the record: classified from their
+    /// archive's header when first recalled, and kept.
+    #[tokio::test]
+    async fn an_older_archive_is_classified_from_its_header_when_first_recalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let archives = crate::session::conversations_dir(dir.path());
+        std::fs::create_dir_all(&archives).unwrap();
+        let header = |key: &str| {
+            format!(
+                "---\nlog: 1\ntrigger: session-reset\nchannel: chat\npulse: \"Echo\"\n\
+                 session_key: \"{key}\"\nmessage_count: 2\n---\n\n# Conversation\n"
+            )
+        };
+        std::fs::write(archives.join("conversation-021.md"), header("owner")).unwrap();
+        std::fs::write(archives.join("conversation-022.md"), header("guest:dee")).unwrap();
+        let found = vec![
+            episode(0.9, 21, "e21", "the owner's"),
+            episode(0.8, 22, "e22", "a guest's"),
+        ];
+        let source = Arc::new(FakeRecall::answering(found));
+        let (state, sent) = recalling_state_with(
+            dir.path(),
+            injecting(),
+            source,
+            Duration::from_secs(2),
+            Vec::new(),
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let turn = user_turns(&sent).pop().unwrap();
+        assert!(turn.contains("- (conversation-021) the owner's"), "{turn}");
+        assert!(!turn.contains("a guest's"), "{turn}");
+        let kept = std::fs::read_to_string(dir.path().join("graph_authors.json")).unwrap();
+        assert_eq!(
+            kept,
+            r#"{"21":{"class":"owner","session_key":"owner"},"22":{"class":"guest","session_key":"guest:dee"}}"#
+        );
+    }
+
+    /// Q3: a turn that resets queues its archive ahead of its own recall;
+    /// missing the deadline behind it is said at debug, not as an outage.
+    #[tokio::test]
+    async fn a_recall_missed_behind_a_reset_ingest_is_not_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = injecting();
+        config.sessions.owner_message_cap = 2;
+        let (graph, fake) = fake_graph();
+        let source = Arc::new(FakeRecall::paced(
+            vec![Duration::ZERO, Duration::from_secs(30)],
+            episodes(),
+        ));
+        let (mut state, sent) =
+            recalling_state(dir.path(), config, source, Duration::from_millis(200)).await;
+        Arc::get_mut(&mut state).unwrap().graph = Some(graph);
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ((status, body), logs) =
+            with_logs(tracing::Level::DEBUG, post_chat_on(&app, "tui", QUESTION)).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        state.graph.as_ref().unwrap().stats().await.unwrap();
+        assert!(
+            fake.calls()
+                .contains(&"ingest conversation-001".to_string()),
+            "the second turn reset"
+        );
+        assert_eq!(user_turns(&sent), [recalled_question(), plain_question()]);
+        let recall_warnings: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("[recall]"))
+            .collect();
+        assert!(recall_warnings.is_empty(), "{recall_warnings:?}");
+        assert!(
+            logs.contains("behind the archive this turn's reset queued"),
+            "{logs}"
+        );
     }
 
     /// Recall is off by default, and while the graph is off.
@@ -10999,8 +11198,14 @@ mod recall_e2e {
             config.graph.context_injection_guests = true;
             config.security.injection_detection = true;
             let source = Arc::new(FakeRecall::answering(episodes()));
-            let (state, sent) =
-                recalling_state(dir.path(), config, source.clone(), Duration::from_secs(2)).await;
+            let (state, sent) = recalling_state_with(
+                dir.path(),
+                config,
+                source.clone(),
+                Duration::from_secs(2),
+                guest_wrote(&[3, 5, 12]),
+            )
+            .await;
             let app = build_app(Arc::clone(&state));
 
             let (status, body) = post_chat(&app, message).await;

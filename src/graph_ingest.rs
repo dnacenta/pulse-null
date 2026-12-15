@@ -38,7 +38,10 @@
 //!   header says `trust: local-peer`; a task's or a research run's is the
 //!   pulse's own. A key that is not the owner's anywhere in what was read
 //!   makes it episodes only, never extracted (#148). Only regular files are
-//!   read, and only their first [`HEADER_BYTES`].
+//!   read, and only their first [`HEADER_BYTES`]. The same reading gives the
+//!   author class the graph service records for every archive it ingests
+//!   ([`archive_authorship`], [`crate::graph_authors`]): only an archive the
+//!   owner's turns may recall is ever extracted.
 //! - **No history replay.** The first boot with a ledger starts the
 //!   watermark at the newest archive on disk. The store cannot cheaply say
 //!   which older archives it holds, and replaying the history is a backfill
@@ -57,8 +60,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
+use crate::graph_authors::{AuthorClass, Authorship};
 use crate::graph_service::{Extraction, GraphHandle};
 use crate::server::AppState;
+use crate::session_key::SessionKey;
 
 /// The ledger, in the pulse root beside the extraction ledger.
 const LEDGER_FILE: &str = "graph_ingest.json";
@@ -348,7 +353,7 @@ fn examine(path: &Path, pulse_extracts: bool) -> Examined {
 /// The first [`HEADER_BYTES`] of the regular file at `path`; `None` for a
 /// link, a FIFO, a device or a directory. Opened without following a link
 /// and without blocking, and checked again once open.
-fn read_head(path: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn read_head(path: &Path) -> std::io::Result<Option<String>> {
     use std::os::unix::fs::OpenOptionsExt;
     if !std::fs::symlink_metadata(path)?.file_type().is_file() {
         return Ok(None);
@@ -399,9 +404,24 @@ fn caught_up_kind(trigger: &str) -> Option<Kind> {
 }
 
 /// How an archive is caught up, from the start of its text: `None` when it
-/// is not one to catch up. Trust is read from the header alone; a key that
-/// is not the owner's anywhere in `head` only ever refuses.
+/// is not one to catch up. Only an archive whose author the owner's turns
+/// may recall ([`archive_authorship`]) is ever extracted.
 fn catch_up_extraction(head: &str, pulse_extracts: bool) -> Option<Extraction> {
+    archive_authorship(head).map(|authorship| {
+        if authorship.trusted() {
+            Extraction::for_session(true, pulse_extracts)
+        } else {
+            Extraction::Never
+        }
+    })
+}
+
+/// Who wrote an archive, from the start of its text: `None` when it is not
+/// one a live path ingests. The catch-up's extraction and the author record
+/// ([`crate::graph_authors`]) both come from here. Trust is read from the
+/// header alone; a key that is not the owner's anywhere in `head` only ever
+/// refuses.
+pub(crate) fn archive_authorship(head: &str) -> Option<Authorship> {
     let header = header_lines(head)?;
     let trigger = header
         .iter()
@@ -409,22 +429,67 @@ fn catch_up_extraction(head: &str, pulse_extracts: bool) -> Option<Extraction> {
         .trim();
     let kind = caught_up_kind(trigger)?;
     if crate::graph_extract::non_owner_key(head).is_some() {
-        return Some(Extraction::Never);
+        return Some(match kind {
+            Kind::Session => sender(&header, head),
+            Kind::OwnWork | Kind::Dialogue => Authorship::untrusted(),
+        });
     }
-    let trusted = match kind {
-        // Any key line left in the header names the owner: a non-owner one
-        // was refused above.
-        Kind::Session => header
-            .iter()
-            .any(|line| line.trim_start().starts_with("session_key:")),
-        Kind::OwnWork => true,
-        Kind::Dialogue => from_a_local_peer(&header),
-    };
-    Some(if trusted {
-        Extraction::for_session(true, pulse_extracts)
-    } else {
-        Extraction::Never
+    // Any key line left names the owner: a non-owner one was refused above.
+    let header_key = header
+        .iter()
+        .find_map(|line| line.trim_start().strip_prefix("session_key:"))
+        .and_then(quoted);
+    Some(match kind {
+        Kind::Session => match header_key {
+            Some(key) => Authorship::of(AuthorClass::Owner, Some(key)),
+            None => Authorship::untrusted(),
+        },
+        Kind::OwnWork => Authorship::of(AuthorClass::Task, None),
+        Kind::Dialogue if from_a_local_peer(&header) => {
+            Authorship::of(AuthorClass::LocalPeer, None)
+        }
+        Kind::Dialogue => Authorship::untrusted(),
     })
+}
+
+/// A session archive with a key that is not the owner's: a guest's or a
+/// peer's, when every key line in `head` names the same one and the header
+/// has it; anything else is untrusted.
+fn sender(header: &[&str], head: &str) -> Authorship {
+    let (Some(all), Some(in_header)) =
+        (key_values(head.lines()), key_values(header.iter().copied()))
+    else {
+        return Authorship::untrusted();
+    };
+    let Some(&key) = in_header.first() else {
+        return Authorship::untrusted();
+    };
+    if all.iter().any(|other| *other != key) {
+        return Authorship::untrusted();
+    }
+    let stored = SessionKey::from_stored(key);
+    let class = if stored.is_guest() {
+        AuthorClass::Guest
+    } else if stored.is_peer() {
+        AuthorClass::Peer
+    } else {
+        return Authorship::untrusted();
+    };
+    Authorship::of(class, Some(key))
+}
+
+/// The value of every `session_key:` line in `lines`; `None` when one is not
+/// quoted.
+fn key_values<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<&'a str>> {
+    lines
+        .filter_map(|line| line.trim_start().strip_prefix("session_key:"))
+        .map(quoted)
+        .collect()
+}
+
+/// The text inside a value's double quotes.
+fn quoted(value: &str) -> Option<&str> {
+    value.trim().strip_prefix('"')?.strip_suffix('"')
 }
 
 /// The header between the opening `---` and the next one; `None` when
@@ -681,6 +746,121 @@ mod tests {
         );
         assert_eq!(classify("comms-end", None, "trust: public\n", "hi"), never);
         assert_eq!(classify("comms-end", None, "", "hi"), never);
+    }
+
+    fn author_of(
+        trigger: &str,
+        key: Option<&str>,
+        header_extra: &str,
+        body: &str,
+    ) -> Option<Authorship> {
+        archive_authorship(&archive_text(trigger, key, header_extra, body))
+    }
+
+    #[test]
+    fn the_author_class_comes_from_the_header() {
+        use AuthorClass::{Guest, LocalPeer, Owner, Peer, Task};
+        let untrusted = Some(Authorship::untrusted());
+        for trigger in ["session-reset", "session-expired", "server-shutdown"] {
+            assert_eq!(
+                author_of(trigger, Some("owner"), "", "hi"),
+                Some(Authorship::of(Owner, Some("owner"))),
+                "{trigger}"
+            );
+            assert_eq!(
+                author_of(trigger, Some("guest:dee"), "", "hi"),
+                Some(Authorship::of(Guest, Some("guest:dee"))),
+                "{trigger}"
+            );
+            assert_eq!(
+                author_of(trigger, Some("peer:nova"), "", "hi"),
+                Some(Authorship::of(Peer, Some("peer:nova"))),
+                "{trigger}"
+            );
+            assert_eq!(author_of(trigger, None, "", "hi"), untrusted, "{trigger}");
+        }
+        for trigger in ["task-end-morning", "research-end-rust"] {
+            assert_eq!(
+                author_of(trigger, None, "", "hi"),
+                Some(Authorship::of(Task, None))
+            );
+        }
+        assert_eq!(
+            author_of("comms-end", None, "trust: local-peer\n", "hi"),
+            Some(Authorship::of(LocalPeer, None))
+        );
+        assert_eq!(
+            author_of(
+                "comms-end",
+                None,
+                "trust: local-peer\ntrust: public\n",
+                "hi"
+            ),
+            untrusted,
+            "every trust line must say local-peer"
+        );
+        assert_eq!(
+            author_of("comms-end", None, "trust: public\n", "hi"),
+            untrusted
+        );
+        assert_eq!(author_of("call-ended", Some("guest:c"), "", "hi"), None);
+        assert_eq!(author_of("checkpoint", Some("owner"), "", "hi"), None);
+    }
+
+    /// A guest's or a peer's class, with its key, only when every key line
+    /// names that one key and the header has it.
+    #[test]
+    fn conflicting_unquoted_or_body_only_keys_are_untrusted() {
+        let untrusted = Some(Authorship::untrusted());
+        let second_key = "session_key: \"guest:eve\"\n";
+        assert_eq!(
+            author_of("session-reset", Some("guest:dee"), second_key, "hi"),
+            untrusted
+        );
+        assert_eq!(
+            author_of(
+                "session-reset",
+                Some("owner"),
+                "",
+                "session_key: \"guest:x\""
+            ),
+            untrusted
+        );
+        assert_eq!(
+            author_of("session-reset", None, "session_key: guest:dee\n", "hi"),
+            untrusted
+        );
+        assert_eq!(
+            author_of("session-reset", None, "", "session_key: \"guest:dee\""),
+            untrusted
+        );
+        assert_eq!(
+            author_of("session-reset", None, "", "session_key: \"owner\""),
+            untrusted
+        );
+        assert_eq!(
+            author_of("task-end-digest", Some("guest:dee"), "", "hi"),
+            untrusted
+        );
+    }
+
+    /// The catch-up extracts an archive exactly when the owner may recall it.
+    #[test]
+    fn the_catch_up_extracts_exactly_what_the_owner_may_recall() {
+        let cases = [
+            ("session-reset", Some("owner"), ""),
+            ("session-reset", Some("guest:dee"), ""),
+            ("session-reset", None, ""),
+            ("task-end-x", None, ""),
+            ("comms-end", None, "trust: local-peer\n"),
+            ("comms-end", None, "trust: public\n"),
+        ];
+        for (trigger, key, extra) in cases {
+            let text = archive_text(trigger, key, extra, "hi");
+            let trusted = archive_authorship(&text).unwrap().trusted();
+            let extracted = catch_up_extraction(&text, true) == Some(Extraction::Now);
+            assert_eq!(trusted, extracted, "{trigger} {key:?} {extra:?}");
+        }
     }
 
     /// H1: a body line cannot lend a peer dialogue the owner's key.

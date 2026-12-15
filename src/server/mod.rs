@@ -96,12 +96,18 @@ pub struct AppState {
     pub hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
 }
 
-/// What `/chat` turns recall from: the pulse's graph, when it has one.
+/// What `/chat` turns recall from: the pulse's graph, when it has one, and
+/// its author record, which says what each sender may see.
 #[must_use]
 pub fn turn_recall(
     graph: Option<&crate::graph_service::GraphHandle>,
 ) -> Option<crate::graph_service::TurnRecall> {
-    graph.map(|graph| crate::graph_service::TurnRecall::new(Arc::new(graph.clone())))
+    let graph = graph?;
+    let authors = graph.archive_authors()?;
+    Some(crate::graph_service::TurnRecall::new(
+        Arc::new(graph.clone()),
+        authors,
+    ))
 }
 
 impl AppState {

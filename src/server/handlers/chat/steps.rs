@@ -16,6 +16,8 @@ use pulse_system_types::llm::{
 use super::{ChatRequest, ChatResponse, TurnGuard, TurnResult, MAX_FALLBACKS_PER_SESSION};
 use crate::context::CompactionResult;
 use crate::errors::ProviderError;
+use crate::graph_authors::Audience;
+use crate::graph_service::RecallAsk;
 use crate::hidden_calls::HiddenCallCounts;
 use crate::intake_audit::AuditStage;
 use crate::interaction::InteractionRecord;
@@ -335,10 +337,10 @@ impl PreTurnMarks {
 /// this message. Session resets archive to disk — shed in isolation (the
 /// in-memory session simply keeps growing for the duration of the
 /// diagnosis).
-pub(super) fn maybe_reset_session(turn: &TurnScope<'_>, data: &mut SessionData) {
+pub(super) fn maybe_reset_session(turn: &TurnScope<'_>, data: &mut SessionData) -> ResetIngest {
     let limits = session_limits(turn);
     if turn.isolated || !data.should_reset(&limits) {
-        return;
+        return ResetIngest::None;
     }
     tracing::info!(
         "[session-reset] auto-reset triggered for {} (msgs={}, cap={}, age_s={}, time_cap={})",
@@ -350,7 +352,15 @@ pub(super) fn maybe_reset_session(turn: &TurnScope<'_>, data: &mut SessionData) 
             .num_seconds(),
         limits.time_cap_seconds,
     );
-    reset_now(turn, data);
+    reset_now(turn, data)
+}
+
+/// Whether this turn's reset queued an archive for ingest, ahead of the
+/// turn's own graph requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResetIngest {
+    Queued,
+    None,
 }
 
 fn session_limits(turn: &TurnScope<'_>) -> crate::config::ChannelLimits {
@@ -361,34 +371,43 @@ fn session_limits(turn: &TurnScope<'_>) -> crate::config::ChannelLimits {
     }
 }
 
-fn reset_now(turn: &TurnScope<'_>, data: &mut SessionData) {
+fn reset_now(turn: &TurnScope<'_>, data: &mut SessionData) -> ResetIngest {
     let state = turn.state;
     if turn.is_call {
         // Archived by the background sweep, off the caller's line.
         if let Some(ended) = crate::session_store::begin_fresh(data) {
             state.session_store.queue_ended_call(ended);
         }
-    } else if let Some(archive) = crate::session_store::reset_session(
+        return ResetIngest::None;
+    }
+    crate::session_store::reset_session(
         data,
         &state.root_dir,
         &state.config.pulse.name,
         crate::session_store::RESET_AT_LIMIT,
-    ) {
-        ingest_reset_archive(turn, archive);
-    }
+    )
+    .map_or(ResetIngest::None, |archive| {
+        ingest_reset_archive(turn, archive)
+    })
 }
 
 /// Queue the archive a reset just wrote for ingest, ahead of anything this
 /// turn asks of the graph. Only the owner's sessions go on to extraction; a
 /// guest's or a peer's become episodes only, for good (#148). Never waits:
 /// a full queue leaves the archive on disk, not ingested.
-fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) {
-    if let Some(graph) = turn.state.ingest_graph() {
-        let extraction = crate::graph_service::Extraction::for_session(
-            turn.key.is_owner(),
-            turn.state.config.graph.extract,
-        );
-        graph.ingest(archive, extraction);
+fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) -> ResetIngest {
+    let Some(graph) = turn.state.ingest_graph() else {
+        return ResetIngest::None;
+    };
+    let extraction = crate::graph_service::Extraction::for_session(
+        turn.key.is_owner(),
+        turn.state.config.graph.extract,
+    );
+    match graph.ingest(archive, extraction) {
+        crate::graph_service::Enqueued::Queued => ResetIngest::Queued,
+        crate::graph_service::Enqueued::Full | crate::graph_service::Enqueued::Stopped => {
+            ResetIngest::None
+        }
     }
 }
 
@@ -419,10 +438,17 @@ pub(super) struct Recall {
 }
 
 /// This turn's recall, or `None` when recall is off for it. The block is
-/// `None` when recall found nothing or did not answer within its deadline.
-/// Runs after a reset, so the archive that reset queued is ingested first
-/// when the graph gets to it in time. Makes no model call.
-pub(super) async fn recall(turn: &TurnScope<'_>, message: &UserMessage<'_>) -> Option<Recall> {
+/// `None` when recall found nothing the sender may see, or did not answer
+/// within its deadline. An owner's turn recalls the owner's sessions, the
+/// pulse's own work and authenticated local peers; a guest's or a peer's
+/// only its own earlier sessions. Runs after a reset, so the archive that
+/// reset queued is ingested first when the graph gets to it in time; a
+/// deadline missed behind it is not an outage. Makes no model call.
+pub(super) async fn recall(
+    turn: &TurnScope<'_>,
+    message: &UserMessage<'_>,
+    reset: ResetIngest,
+) -> Option<Recall> {
     let recall = turn
         .state
         .recall
@@ -430,7 +456,12 @@ pub(super) async fn recall(turn: &TurnScope<'_>, message: &UserMessage<'_>) -> O
         .filter(|_| recalls(turn, message))?;
     let asked = std::time::Instant::now();
     let found = recall
-        .episodes(turn.req.message.clone(), RECALL_LIMIT)
+        .episodes(RecallAsk {
+            query: turn.req.message.clone(),
+            audience: Audience::of(turn.key),
+            limit: RECALL_LIMIT,
+            behind_ingest: reset == ResetIngest::Queued,
+        })
         .await;
     Some(Recall {
         block: render_recall_block(&found, turn.state.config.graph.context_max_tokens),
