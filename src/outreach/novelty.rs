@@ -15,12 +15,15 @@
 //! an episode pays nothing.
 //!
 //! Loading the ONNX runtime is slow and can fail (no cache, and no network
-//! or `HF_HUB_OFFLINE` set, on first ever use). Both are handled the same
-//! way: an `Err` from
+//! or `HF_HUB_OFFLINE` set, on first ever use). With `[graph]
+//! allow_model_download` off, an incomplete cache is refused before the
+//! model is touched, so nothing is downloaded (one WARN names the cache).
+//! Every failure is handled the same way: an `Err` from
 //! [`NoveltyIndex::max_similarity`] means novelty is *unknown*, and the gate
 //! reads unknown as a rejection. Under-firing is the recoverable direction.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use recall_echo::graph::embed::{Embedder, LazyEmbedder};
 
@@ -44,18 +47,49 @@ const JOURNAL_DOCS: &[&str] = &[
     "FINDINGS.md",
 ];
 
+/// The missing-model WARN was given, once per process: novelty is built
+/// afresh for every candidate.
+static WARNED_MODEL_MISSING: AtomicBool = AtomicBool::new(false);
+
 /// Novelty backed by recall-echo's local embedding model.
 pub struct EmbeddingNovelty {
     embedder: LazyEmbedder,
+    /// Where the model is read from.
+    model_cache: PathBuf,
+    allow_model_download: bool,
 }
 
 impl EmbeddingNovelty {
     /// Construction is free — the model loads on first actual comparison.
     #[must_use]
-    pub fn new(root_dir: &Path) -> Self {
+    pub fn new(root_dir: &Path, allow_model_download: bool) -> Self {
         Self {
             embedder: LazyEmbedder::new(&models_dir(root_dir)),
+            model_cache: crate::graph_service::model_cache_dir(
+                &root_dir.join("memory").join("graph"),
+            ),
+            allow_model_download,
         }
+    }
+
+    /// Why the model must not be loaded now: it would be downloaded, which
+    /// `[graph] allow_model_download` forbids.
+    fn download_refusal(&self) -> Option<String> {
+        if !crate::graph_service::download_refused(&self.model_cache, self.allow_model_download) {
+            return None;
+        }
+        if !WARNED_MODEL_MISSING.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                "outreach: the embedding model is not fully cached in {} and [graph] \
+                 allow_model_download is off; novelty is unknown and candidates are rejected \
+                 until it is",
+                self.model_cache.display()
+            );
+        }
+        Some(format!(
+            "the embedding model is not cached in {} and downloads are off",
+            self.model_cache.display()
+        ))
     }
 }
 
@@ -70,6 +104,9 @@ impl NoveltyIndex for EmbeddingNovelty {
         if corpus.is_empty() {
             // Nothing on the record yet, so nothing can be a restatement.
             return Ok(0.0);
+        }
+        if let Some(refusal) = self.download_refusal() {
+            return Err(refusal);
         }
 
         let embedder = self.embedder.get().map_err(|e| e.to_string())?;
@@ -244,8 +281,35 @@ Body text that is not a heading.
         // Must not touch the ONNX runtime: the first message a pulse ever
         // sends cannot be a restatement of nothing.
         let tmp = TempDir::new().unwrap();
-        let novelty = EmbeddingNovelty::new(tmp.path());
+        let novelty = EmbeddingNovelty::new(tmp.path(), false);
         assert_eq!(novelty.max_similarity("anything", &[]).unwrap(), 0.0);
+    }
+
+    /// With downloads off and the cache incomplete, novelty fails closed
+    /// before the model is touched: unknown, so the candidate is rejected.
+    #[test]
+    fn a_missing_model_is_unknown_novelty_when_downloads_are_off() {
+        let empty_cache = TempDir::new().unwrap();
+        let novelty = EmbeddingNovelty {
+            embedder: LazyEmbedder::new(empty_cache.path()),
+            model_cache: empty_cache.path().to_path_buf(),
+            allow_model_download: false,
+        };
+
+        let refused = novelty
+            .max_similarity("headline", &["on the record".to_string()])
+            .unwrap_err();
+
+        assert!(refused.contains("downloads are off"), "{refused}");
+        assert!(
+            refused.contains(&empty_cache.path().display().to_string()),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_dir(empty_cache.path()).unwrap().count(),
+            0,
+            "nothing fetched or created"
+        );
     }
 
     /// Novelty reads the model from the directory the graph embeds with:

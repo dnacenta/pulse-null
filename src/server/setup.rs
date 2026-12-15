@@ -3,13 +3,14 @@
 //! Eliminates duplication of monitor creation, tool registration, and plugin
 //! initialization between the standalone server and multi-pulse boot paths.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::graph_service::GraphHandle;
+use crate::graph_service::{Extraction, GraphHandle};
 use crate::hidden_calls::HiddenCalls;
 use crate::plugins::manager::PluginManager;
+use crate::session_store::EndedArchive;
 use crate::tools::ToolRegistry;
 use pulse_system_types::monitoring::{CognitiveMonitor, OutcomeTracker, PipelineMonitor};
 
@@ -363,13 +364,15 @@ pub(crate) async fn cleanup_sessions(state: &Arc<super::AppState>, ingest: bool)
 }
 
 /// Ingest expired session archives into the knowledge graph, one after
-/// another, waiting for room in the graph queue.
-async fn ingest_expired_archives(state: &Arc<super::AppState>, archived_paths: Vec<PathBuf>) {
+/// another, waiting for room in the graph queue. Only the owner's are
+/// extracted; a guest's or a peer's become episodes only (#148).
+async fn ingest_expired_archives(state: &Arc<super::AppState>, archived: Vec<EndedArchive>) {
     let Some(graph) = &state.graph else {
         return;
     };
-    for path in archived_paths {
-        graph.ingest_and_wait(path, true).await;
+    for ended in archived {
+        let extraction = Extraction::for_session(ended.owner, state.config.graph.extract);
+        graph.ingest_and_wait(ended.path, extraction).await;
     }
 }
 

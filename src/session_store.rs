@@ -541,6 +541,23 @@ fn archive_on_shutdown(
     path
 }
 
+/// An archive an ended session left, and whether the session was the
+/// owner's: only the owner's are ever extracted (#148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedArchive {
+    pub path: PathBuf,
+    pub owner: bool,
+}
+
+impl EndedArchive {
+    fn of(path: PathBuf, key: &str) -> Self {
+        Self {
+            path,
+            owner: crate::session_key::SessionKey::from_stored(key).is_owner(),
+        }
+    }
+}
+
 /// Resolve a raw channel+sender pair into an identity class.
 ///
 /// Identity classes determine session boundaries, trust levels, and resource
@@ -1213,8 +1230,9 @@ impl SessionStore {
     }
 
     /// Clean up expired sessions, archiving them first.
-    /// Returns the paths of any archived conversations (for graph ingestion).
-    pub async fn cleanup_expired(&self, root_dir: &Path, pulse_name: &str) -> Vec<PathBuf> {
+    /// Returns the archived conversations and whose they were (for graph
+    /// ingestion).
+    pub async fn cleanup_expired(&self, root_dir: &Path, pulse_name: &str) -> Vec<EndedArchive> {
         let mut expired_keys = Vec::new();
 
         {
@@ -1246,7 +1264,7 @@ impl SessionStore {
                         "session-expired",
                         Some(key),
                     ) {
-                        archived_paths.push(path);
+                        archived_paths.push(EndedArchive::of(path, key));
                     }
                 }
 
@@ -1263,18 +1281,17 @@ impl SessionStore {
     }
 
     /// Archive all sessions (for shutdown).
-    /// Returns the paths of archived conversations (for graph ingestion).
-    pub async fn archive_all(&self, root_dir: &Path, pulse_name: &str) -> Vec<PathBuf> {
+    /// Returns the archived conversations and whose they were (for graph
+    /// ingestion).
+    pub async fn archive_all(&self, root_dir: &Path, pulse_name: &str) -> Vec<EndedArchive> {
         let sessions = self.sessions.read().await;
         let mut archived_paths = Vec::new();
         for (key, session) in sessions.iter() {
             let session = session.read().await;
-            archived_paths.extend(archive_on_shutdown(
-                root_dir,
-                pulse_name,
-                key,
-                &session.data,
-            ));
+            archived_paths.extend(
+                archive_on_shutdown(root_dir, pulse_name, key, &session.data)
+                    .map(|path| EndedArchive::of(path, key)),
+            );
         }
 
         // Voice calls end with the process: archived here, in line (the

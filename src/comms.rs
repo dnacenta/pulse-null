@@ -574,9 +574,13 @@ fn archive(
                 // Entity extraction (an LLM pass over the text, on the daily
                 // budget) only for an authenticated local peer; anything
                 // less trusted gets episodes only.
-                let extract = matches!(trust, ConversationTrust::LocalPeer);
+                let extraction = if matches!(trust, ConversationTrust::LocalPeer) {
+                    crate::graph_service::Extraction::Now
+                } else {
+                    crate::graph_service::Extraction::Never
+                };
                 let graph = graph.clone();
-                tokio::spawn(async move { graph.ingest_and_wait(path, extract).await });
+                tokio::spawn(async move { graph.ingest_and_wait(path, extraction).await });
             }
             true
         }

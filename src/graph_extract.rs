@@ -47,6 +47,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,7 +58,7 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::graph_service::{GraphHandle, WeakGraphHandle};
+use crate::graph_service::{GraphHandle, StoreMode, WeakGraphHandle};
 use crate::hidden_calls::HiddenCalls;
 
 /// Archives waiting beyond the one in flight. More than this and the newest
@@ -96,15 +97,47 @@ struct RecallBackend {
     memory_dir: PathBuf,
     overrides: CliOverrides,
     graph: WeakGraphHandle,
+    /// Where the embedding model extraction loads is cached.
+    model_cache: PathBuf,
+    allow_model_download: bool,
+    /// The missing-model WARN was given.
+    warned: AtomicBool,
+}
+
+impl RecallBackend {
+    /// Why extraction must not run now: it would download the embedding
+    /// model, which `[graph] allow_model_download` forbids. Says so once.
+    fn download_refusal(&self) -> Option<String> {
+        if !crate::graph_service::download_refused(&self.model_cache, self.allow_model_download) {
+            return None;
+        }
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                "graph: extraction skipped: the embedding model is not fully cached in {} and \
+                 [graph] allow_model_download is off; archives stay pending until it is",
+                self.model_cache.display()
+            );
+        }
+        Some(format!(
+            "the embedding model is not cached in {} and downloads are off",
+            self.model_cache.display()
+        ))
+    }
 }
 
 impl ExtractBackend for RecallBackend {
     fn extract(&self, log_number: u32) -> Pin<Box<dyn Future<Output = ExtractResult> + Send + '_>> {
-        Box::pin(recall_echo::archive_extract::extract_archive(
-            &self.memory_dir,
-            log_number,
-            &self.overrides,
-        ))
+        Box::pin(async move {
+            if let Some(refusal) = self.download_refusal() {
+                return Err(ExtractArchiveError::ProviderUnavailable(refusal));
+            }
+            recall_echo::archive_extract::extract_archive(
+                &self.memory_dir,
+                log_number,
+                &self.overrides,
+            )
+            .await
+        })
     }
 
     fn pending(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u32>, String>> + Send + '_>> {
@@ -117,12 +150,25 @@ impl ExtractBackend for RecallBackend {
     }
 }
 
-/// Whether `memory/.recall-echo.toml` keeps the store embedded: recall-echo
-/// opens SurrealKV for any mode but `server`.
-fn store_is_embedded(memory_dir: &Path) -> bool {
-    recall_echo::config::load(memory_dir)
-        .graph
-        .is_none_or(|graph| graph.mode != "server")
+/// Whether the store is one extraction can run against: a server. The mode
+/// is the graph service's own strict decision, so a broken
+/// `.recall-echo.toml` is reported as broken, not as embedded.
+fn extracts_against(config: &Config, memory_dir: &Path) -> bool {
+    let expects_server = crate::graph_service::GraphOptions::of(config).expects_server;
+    match crate::graph_service::store_mode(expects_server, memory_dir) {
+        Ok(StoreMode::Server) => true,
+        Ok(StoreMode::Embedded) => {
+            tracing::info!(
+                "graph: extraction off: the store is embedded, and extraction opens a store \
+                 of its own beside the pulse's; archives are ingested as episodes only"
+            );
+            false
+        }
+        Err(reason) => {
+            tracing::info!("graph: extraction off: {reason}");
+            false
+        }
+    }
 }
 
 /// How the extraction CLI is spawned for this pulse.
@@ -379,15 +425,14 @@ impl GraphExtractor {
             return None;
         }
         let memory_dir = root_dir.join("memory");
-        if store_is_embedded(&memory_dir) {
-            tracing::info!(
-                "graph: extraction off: the store is embedded, and extraction opens a store \
-                 of its own beside the pulse's; archives are ingested as episodes only"
-            );
+        if !extracts_against(config, &memory_dir) {
             return None;
         }
         let backend = RecallBackend {
             overrides: cli_overrides(config, root_dir, &memory_dir),
+            model_cache: crate::graph_service::model_cache_dir(&memory_dir.join("graph")),
+            allow_model_download: graph.allow_model_download,
+            warned: AtomicBool::new(false),
             memory_dir,
             graph: service.downgrade(),
         };
@@ -1490,39 +1535,99 @@ mod tests {
         assert!(crate::cli_provider::adapters::by_recall_echo_provider("anthropic").is_none());
     }
 
-    /// A pulse root whose `memory/.recall-echo.toml` sets `[graph] mode`
+    /// A pulse root whose `memory/.recall-echo.toml` holds `content`
     /// (`None`: no file at all).
-    fn pulse_with_store_mode(mode: Option<&str>) -> tempfile::TempDir {
+    fn pulse_with_recall_toml(content: Option<&str>) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         let memory = tmp.path().join("memory");
         std::fs::create_dir_all(&memory).unwrap();
-        if let Some(mode) = mode {
-            std::fs::write(
-                memory.join(".recall-echo.toml"),
-                format!("[graph]\nmode = \"{mode}\"\n"),
-            )
-            .unwrap();
+        if let Some(content) = content {
+            std::fs::write(memory.join(".recall-echo.toml"), content).unwrap();
         }
         tmp
     }
 
-    #[tokio::test]
-    async fn an_embedded_store_turns_extraction_off() {
-        let config = crate::config::test_support::minimal_config();
-        let (graph, _fake) = crate::graph_service::testing::fake_graph();
-        for mode in [None, Some("embedded")] {
-            let pulse = pulse_with_store_mode(mode);
-            assert!(store_is_embedded(&pulse.path().join("memory")), "{mode:?}");
-            let extractor =
-                GraphExtractor::for_pulse(&config, pulse.path(), Some(&graph), &Arc::default());
-            assert!(extractor.is_none(), "{mode:?}");
+    const SERVER_TOML: &str = "[graph]\nmode = \"server\"\n";
+
+    /// INFO and above logged while `run` drives a fresh current-thread
+    /// runtime, with whether `for_pulse` built an extractor.
+    fn for_pulse_logged(config: &Config, root: &Path) -> (bool, String) {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        let built = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (graph, _fake) = crate::graph_service::testing::fake_graph();
+                    GraphExtractor::for_pulse(config, root, Some(&graph), &Arc::default()).is_some()
+                })
+        });
+        let text = buf.lock().unwrap().clone();
+        (built, String::from_utf8(text).unwrap())
+    }
+
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
         }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_embedded_store_turns_extraction_off() {
+        let config = crate::config::test_support::minimal_config();
+        for content in [None, Some("[graph]\nmode = \"embedded\"\n")] {
+            let pulse = pulse_with_recall_toml(content);
+            let (built, logs) = for_pulse_logged(&config, pulse.path());
+            assert!(!built, "{content:?}");
+            assert!(logs.contains("the store is embedded"), "{logs}");
+        }
+    }
+
+    /// A broken `.recall-echo.toml` is reported as broken, never as an
+    /// embedded store.
+    #[test]
+    fn a_broken_recall_toml_turns_extraction_off_without_calling_it_embedded() {
+        let mut config = crate::config::test_support::minimal_config();
+        for pulse_mode in ["embedded", "server"] {
+            config.graph.mode = pulse_mode.into();
+            let pulse = pulse_with_recall_toml(Some("[graph\nmode ="));
+            let (built, logs) = for_pulse_logged(&config, pulse.path());
+            assert!(!built);
+            assert!(logs.contains("extraction off"), "{logs}");
+            assert!(logs.contains(".recall-echo.toml"), "{logs}");
+            assert!(!logs.contains("the store is embedded"), "{logs}");
+        }
+    }
+
+    #[test]
+    fn a_server_pulse_without_a_server_recall_toml_does_not_extract() {
+        let mut config = crate::config::test_support::minimal_config();
+        config.graph.mode = "server".into();
+        let pulse = pulse_with_recall_toml(None);
+        let (built, logs) = for_pulse_logged(&config, pulse.path());
+        assert!(!built);
+        assert!(logs.contains("pulse-null.toml"), "{logs}");
     }
 
     #[tokio::test]
     async fn a_server_store_scans_pending_archives_through_the_graph_service() {
-        let pulse = pulse_with_store_mode(Some("server"));
-        assert!(!store_is_embedded(&pulse.path().join("memory")));
+        let pulse = pulse_with_recall_toml(Some(SERVER_TOML));
         archives(pulse.path(), [1, 2]);
         std::fs::write(pulse.path().join(LEDGER_FILE), r#"{"watermark":1}"#).unwrap();
         let config = crate::config::test_support::minimal_config();
@@ -1540,6 +1645,45 @@ mod tests {
             watermark(&extractor),
             Some(1),
             "nothing pending, nothing queued"
+        );
+    }
+
+    /// Extraction loads the embedding model in a store of its own: with the
+    /// cache incomplete and downloads off it is skipped before recall-echo
+    /// is called, leaving the archive pending and spending nothing.
+    #[tokio::test]
+    async fn extraction_is_skipped_while_the_model_is_missing_and_downloads_are_off() {
+        let pulse = tempfile::tempdir().unwrap();
+        let empty_cache = tempfile::tempdir().unwrap();
+        let (graph, _fake) = crate::graph_service::testing::fake_graph();
+        let backend = |allow_model_download| RecallBackend {
+            memory_dir: pulse.path().join("memory"),
+            overrides: CliOverrides::default(),
+            graph: graph.downgrade(),
+            model_cache: empty_cache.path().to_path_buf(),
+            allow_model_download,
+            warned: AtomicBool::new(false),
+        };
+
+        let refused = backend(false).extract(1).await;
+        match &refused {
+            Err(ExtractArchiveError::ProviderUnavailable(reason)) => {
+                assert!(
+                    reason.contains(&empty_cache.path().display().to_string()),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a skip, got {other:?}"),
+        }
+        assert!(!may_have_called_a_model(&Ok(refused)));
+        assert_eq!(std::fs::read_dir(empty_cache.path()).unwrap().count(), 0);
+
+        // Downloads allowed: the guard steps aside and recall-echo itself
+        // answers (here: no graph initialised, so nothing is opened).
+        let passed = backend(true).extract(1).await;
+        assert!(
+            matches!(passed, Err(ExtractArchiveError::Recall(_))),
+            "{passed:?}"
         );
     }
 }

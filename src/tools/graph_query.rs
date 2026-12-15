@@ -1,11 +1,16 @@
 //! Graph query tool — gives pulses the ability to search their knowledge graph.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use recall_echo::graph::GraphMemory;
 
 use super::{Tool, ToolError, ToolResult};
 use crate::graph_service::GraphHandle;
+
+/// Longest a turn waits for the graph to answer a query: the request may sit
+/// behind whole-archive ingests on the graph thread.
+const QUERY_WAIT: Duration = Duration::from_secs(30);
 
 pub struct GraphQueryTool {
     pulse_root: PathBuf,
@@ -79,11 +84,16 @@ impl Tool for GraphQueryTool {
                 ));
             }
 
-            let (output, retrieved_ids) = self
-                .graph
-                .query(mode, query, limit)
-                .await
-                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            let (output, retrieved_ids) =
+                tokio::time::timeout(QUERY_WAIT, self.graph.query(mode, query, limit))
+                    .await
+                    .map_err(|_| {
+                        ToolError::ExecutionFailed(format!(
+                            "the knowledge graph did not answer within {}s",
+                            QUERY_WAIT.as_secs()
+                        ))
+                    })?
+                    .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
             // Emit retrieval manifest for the utility feedback loop.
             // Best-effort, no-op for non-retrieval modes (empty ids).
             // The write goes through `spawn_blocking` so it never
@@ -439,5 +449,30 @@ mod tests {
         assert!(
             matches!(unknown, Err(ToolError::ExecutionFailed(e)) if e.contains("Unknown mode"))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_waits_for_the_graph_at_most_the_query_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory").join("graph")).unwrap();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        fake.hold_stats();
+        let held = tokio::spawn({
+            let graph = graph.clone();
+            async move { graph.stats().await }
+        });
+        fake.stats_started().await;
+        let tool = GraphQueryTool::new(dir.path().to_path_buf(), graph);
+
+        let waited = tool
+            .execute(serde_json::json!({"mode": "entity", "query": "Atlas"}))
+            .await;
+
+        assert!(
+            matches!(&waited, Err(ToolError::ExecutionFailed(e)) if e.contains("did not answer within 30s")),
+            "{waited:?}"
+        );
+        fake.release();
+        held.await.unwrap().unwrap();
     }
 }

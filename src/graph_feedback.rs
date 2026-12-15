@@ -177,15 +177,15 @@ fn outcome_kind_for(outcome: &str) -> Option<recall_echo::graph::utility::Outcom
     }
 }
 
-/// Bridge: after recording an outcome on disk, push utility feedback to
-/// recall-echo through the pulse's graph service. Best-effort — every error
-/// path logs and returns without propagating. `graph` is `None` when the
-/// pulse has no graph.
+/// Bridge: after recording an outcome on disk, hand utility feedback to the
+/// pulse's graph service. Never waits for the graph: the feedback is only
+/// queued, and the service records it and logs a failure. `graph` is `None`
+/// when the pulse has no graph.
 ///
 /// `correlation_id` must match the value passed to `task_context::scope`
 /// during the LLM tool loop, so the manifest reader can union the right
 /// retrieval set.
-pub async fn bridge_feedback(
+pub fn bridge_feedback(
     graph: Option<&GraphHandle>,
     pulse_root: &Path,
     correlation_id: &str,
@@ -203,19 +203,12 @@ pub async fn bridge_feedback(
         return;
     };
     let used = classify_used(&retrieved, response_text);
-    let feedback = Feedback {
+    graph.record_feedback(Feedback {
         correlation_id: correlation_id.to_string(),
         outcome: kind,
         retrieved,
         used,
-    };
-    match graph.record_feedback(feedback).await {
-        Ok(()) => {}
-        Err(e) if e.is_reported() => {
-            tracing::debug!("utility feedback {correlation_id}: not recorded: {e}");
-        }
-        Err(e) => tracing::warn!("utility feedback {correlation_id}: record failed: {e}"),
-    }
+    });
 }
 
 #[cfg(test)]
@@ -354,8 +347,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         emit_manifest_blocking(temp.path(), Some("task-x"), &["ent-a".to_string()]);
         let (graph, fake) = crate::graph_service::testing::fake_graph();
-        bridge_feedback(Some(&graph), temp.path(), "task-x", "surprising", "x").await;
-        bridge_feedback(Some(&graph), temp.path(), "task-x", "wat", "x").await;
+        bridge_feedback(Some(&graph), temp.path(), "task-x", "surprising", "x");
+        bridge_feedback(Some(&graph), temp.path(), "task-x", "wat", "x");
         graph.stats().await.unwrap();
         assert_eq!(fake.calls(), ["stats"]);
     }
@@ -366,7 +359,7 @@ mod tests {
         // correlation_id: the graph is never asked.
         let temp = tempfile::tempdir().unwrap();
         let (graph, fake) = crate::graph_service::testing::fake_graph();
-        bridge_feedback(Some(&graph), temp.path(), "task-no-such", "success", "ok").await;
+        bridge_feedback(Some(&graph), temp.path(), "task-no-such", "success", "ok");
         graph.stats().await.unwrap();
         assert_eq!(fake.calls(), ["stats"]);
     }
@@ -376,10 +369,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         emit_manifest_blocking(temp.path(), Some("task-1"), &["ent-a".to_string()]);
         let (graph, fake) = crate::graph_service::testing::fake_graph();
-        bridge_feedback(Some(&graph), temp.path(), "task-1", "success", "ok").await;
-        assert_eq!(fake.calls(), ["feedback task-1"]);
+        bridge_feedback(Some(&graph), temp.path(), "task-1", "success", "ok");
+        graph.stats().await.unwrap();
+        assert_eq!(fake.calls(), ["feedback task-1", "stats"]);
 
         // No graph: nothing to record into, and nothing fails.
-        bridge_feedback(None, temp.path(), "task-1", "success", "ok").await;
+        bridge_feedback(None, temp.path(), "task-1", "success", "ok");
     }
 }

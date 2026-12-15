@@ -69,7 +69,7 @@ pub fn graph_awareness_hint(root_dir: &Path, query_tool: bool) -> Option<String>
 mod tests {
     use super::*;
     use crate::graph_service::testing::fake_graph;
-    use crate::graph_service::OpenFailure;
+    use crate::graph_service::StoreFailure;
 
     fn pulse_root() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -97,7 +97,7 @@ mod tests {
     async fn an_unavailable_store_leaves_no_cache() {
         let root = pulse_root();
         let (graph, fake) = fake_graph();
-        fake.fail_opens([OpenFailure::Locked]);
+        fake.fail_opens([StoreFailure::Locked]);
 
         cache_graph_stats(&graph, root.path()).await;
 

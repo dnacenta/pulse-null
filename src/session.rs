@@ -886,7 +886,7 @@ mod tests {
     async fn a_sync_against_an_unavailable_store_is_skipped() {
         let root = graph_pulse();
         let (graph, fake) = crate::graph_service::testing::fake_graph();
-        fake.fail_opens([crate::graph_service::OpenFailure::Database]);
+        fake.fail_opens([crate::graph_service::StoreFailure::Database]);
 
         graph_sync_pipeline(&graph, root.path()).await;
 

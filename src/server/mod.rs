@@ -77,8 +77,10 @@ pub struct AppState {
     /// watched dialogue never refuses an `/api/events` client.
     pub comms_permits: Arc<tokio::sync::Semaphore>,
     /// The pulse's one way into its knowledge graph; `None` when `[graph]
-    /// enabled` is off. Nothing in the process opens the store but this. The
-    /// background extractor, when there is one, is attached to it.
+    /// enabled` is off. The pulse's own code opens the store only through
+    /// this; the one other opener is recall-echo's extraction, which opens a
+    /// store of its own and so runs only against a server. The background
+    /// extractor, when there is one, is attached to it.
     pub graph: Option<crate::graph_service::GraphHandle>,
     /// In-process turns for plugins (PN-110), bound to this state once it
     /// exists. Plugins hold clones; shutdown closes and drains it.

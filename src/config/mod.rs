@@ -1188,8 +1188,10 @@ pub struct GraphConfig {
     /// Spend is recorded in `<pulse>/graph_extraction.json`.
     pub extract_daily_token_budget: u64,
     /// Let the graph fetch its embedding model when the local cache lacks a
-    /// file. Off, ingest and recall need the model already cached; without
-    /// it they are skipped with one warning, and nothing is downloaded.
+    /// file. Off, everything that embeds needs the model already cached:
+    /// ingest, recall, the pipeline and vigil syncs, `graph_query`
+    /// search/episodes, extraction and outreach novelty are refused with one
+    /// warning each, and nothing is downloaded.
     pub allow_model_download: bool,
 }
 

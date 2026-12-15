@@ -15,12 +15,12 @@ use super::{boot, setup, turns, AppState};
 use crate::config::Config;
 use crate::coordinator::control::Coordinator;
 use crate::events::EventBus;
-use crate::graph_service::GraphHandle;
+use crate::graph_service::{Extraction, GraphHandle};
 use crate::persist::PersistCoordinator;
 use crate::pidfile;
 use crate::scheduler::intent::IntentQueue;
 use crate::scheduler::Schedule;
-use crate::session_store::SessionStore;
+use crate::session_store::{EndedArchive, SessionStore};
 use crate::streaming::StreamingProvider;
 
 type BoxError = Box<dyn std::error::Error>;
@@ -29,6 +29,8 @@ type BoxError = Box<dyn std::error::Error>;
 const DEFAULT_GRAPH_DATA_DIR: &str = "/opt/pulse-null";
 /// Longest the shutdown waits on ingesting the archives it just wrote.
 const SHUTDOWN_INGEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest the shutdown waits for the graph store to close.
+const GRAPH_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Boot the daemon in `root_dir` and serve until `shutdown` completes, then
 /// shut down in order.
@@ -598,8 +600,10 @@ async fn shut_down(
     let archived_paths = archive_sessions(state).await;
     clean_up_wal(state);
 
-    // 7. Ingest shutdown archives into the knowledge graph
+    // 7. Ingest shutdown archives into the knowledge graph, then close the
+    // store before its server can be stopped underneath it
     ingest_archives(state, archived_paths).await;
+    close_graph(state).await;
 
     // Shut down SurrealDB server if we own it
     stop_graph_server(&state.config).await;
@@ -665,7 +669,7 @@ async fn flush_persistence(state: &AppState) {
 /// Archive all sessions on shutdown and persist to disk. Shed while
 /// isolated: sessions may carry the ephemeral isolation tail, which must
 /// never reach disk (spec Stage 2 — nothing that writes).
-async fn archive_sessions(state: &AppState) -> Vec<PathBuf> {
+async fn archive_sessions(state: &AppState) -> Vec<EndedArchive> {
     if crate::server::isolation::is_active(&state.root_dir) {
         tracing::warn!("shutdown during ISOLATION — session archive/persist shed");
         return Vec::new();
@@ -702,14 +706,15 @@ fn remove_wal_files(wal: &crate::wal::WalWriter, keys: &[String]) {
 }
 
 /// Whether the shutdown archives go into the knowledge graph.
-fn ingests_on_shutdown(config: &Config, archived_paths: &[PathBuf]) -> bool {
+fn ingests_on_shutdown(config: &Config, archived_paths: &[EndedArchive]) -> bool {
     config.graph.enabled && config.graph.auto_ingest && !archived_paths.is_empty()
 }
 
 /// Episodes only on the way out: the process is exiting and would kill an
-/// extraction mid-archive, so these stay pending for later. Bounded: what
-/// is not ingested within [`SHUTDOWN_INGEST_BUDGET`] stays on disk.
-async fn ingest_archives(state: &Arc<AppState>, archived_paths: Vec<PathBuf>) {
+/// extraction mid-archive, so the owner's stay pending for later; anyone
+/// else's are never extracted (#148). Bounded: what is not ingested within
+/// [`SHUTDOWN_INGEST_BUDGET`] stays on disk.
+async fn ingest_archives(state: &Arc<AppState>, archived_paths: Vec<EndedArchive>) {
     let Some(graph) = state
         .graph
         .as_ref()
@@ -728,22 +733,41 @@ async fn ingest_archives(state: &Arc<AppState>, archived_paths: Vec<PathBuf>) {
     }
 }
 
-/// Ingest `paths` in order, as episodes only, until done or `budget` runs
-/// out. Returns how many were served.
+/// Ingest `archives` in order, as episodes only, until done or `budget`
+/// runs out. Returns how many were served.
 async fn ingest_within(
     graph: &GraphHandle,
-    paths: Vec<PathBuf>,
+    archives: Vec<EndedArchive>,
     budget: std::time::Duration,
 ) -> usize {
     let mut served = 0;
     let ingest_all = async {
-        for path in paths {
-            graph.ingest_and_wait(path, false).await;
+        for ended in archives {
+            let extraction = if ended.owner {
+                Extraction::Later
+            } else {
+                Extraction::Never
+            };
+            graph.ingest_and_wait(ended.path, extraction).await;
             served += 1;
         }
     };
     let _ = tokio::time::timeout(budget, ingest_all).await;
     served
+}
+
+/// Drop the open graph store on its own thread, after the shutdown ingest,
+/// so a graph server this daemon stops is not stopped under it. Bounded.
+async fn close_graph(state: &AppState) {
+    let Some(graph) = &state.graph else {
+        return;
+    };
+    if !graph.close(GRAPH_CLOSE_BUDGET).await {
+        tracing::warn!(
+            "graph: the store did not close within {}s; shutting down anyway",
+            GRAPH_CLOSE_BUDGET.as_secs()
+        );
+    }
 }
 
 async fn stop_graph_server(config: &Config) {
@@ -991,7 +1015,10 @@ mod tests {
     #[test]
     fn shutdown_archives_reach_the_graph_only_when_it_ingests() {
         let mut config = offline_config();
-        let archived = vec![PathBuf::from("archive.md")];
+        let archived = vec![EndedArchive {
+            path: PathBuf::from("archive.md"),
+            owner: true,
+        }];
         assert!(!ingests_on_shutdown(&config, &archived));
         config.graph.enabled = true;
         assert!(ingests_on_shutdown(&config, &archived));
@@ -1003,19 +1030,32 @@ mod tests {
     #[tokio::test]
     async fn shutdown_ingest_is_episodes_only_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let archives: Vec<PathBuf> = (1..=3)
+        let archives: Vec<EndedArchive> = (1..=3)
             .map(|log| {
                 let path = dir.path().join(format!("conversation-{log:03}.md"));
                 std::fs::write(&path, "### D\n\nhello\n").unwrap();
-                path
+                EndedArchive {
+                    path,
+                    owner: log != 2,
+                }
             })
             .collect();
         let (graph, fake) = crate::graph_service::testing::fake_graph();
 
         let served = ingest_within(&graph, archives.clone(), Duration::from_secs(30)).await;
         assert_eq!(served, 3);
-        assert_eq!(fake.calls().len(), 3);
         assert!(fake.extracted().is_empty(), "no extraction on the way out");
+        assert_eq!(
+            fake.calls(),
+            [
+                "ingest conversation-001",
+                "ingest conversation-002",
+                "never-extract 2",
+                "ingest conversation-003",
+            ],
+            "the owner's wait for a catch-up, a guest's are closed"
+        );
+        assert!(graph.close(Duration::from_secs(5)).await);
 
         // A service still busy when the budget runs out: nothing more waits.
         fake.hold_stats();

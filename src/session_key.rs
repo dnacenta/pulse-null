@@ -46,6 +46,13 @@ impl SessionKey {
         Self(format!("{GUEST_PREFIX}{sender}"))
     }
 
+    /// A key the session store wrote, read back. A key in none of the three
+    /// shapes is a guest, as [`Self::principal`] says.
+    #[must_use]
+    pub fn from_stored(key: &str) -> Self {
+        Self(key.to_string())
+    }
+
     /// The key as the session store writes it.
     #[must_use]
     pub fn as_str(&self) -> &str {

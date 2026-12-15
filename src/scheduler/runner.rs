@@ -871,7 +871,9 @@ async fn execute_task(
 
         // Graph auto-ingest if enabled
         if let Some(graph) = state.ingest_graph() {
-            graph.ingest_and_wait(archive_path.clone(), true).await;
+            graph
+                .ingest_and_wait(archive_path.clone(), crate::graph_service::Extraction::Now)
+                .await;
         }
 
         // Emit PostInteraction event — archive verified
@@ -935,8 +937,7 @@ async fn execute_task(
             &task.id,
             &outcome_kind,
             &parsed.clean_content,
-        )
-        .await;
+        );
     }
 
     // Prediction markers are refused, never applied (PN-133): the store is

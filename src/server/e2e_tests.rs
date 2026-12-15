@@ -8839,7 +8839,11 @@ mod turn_steps {
         assert_eq!(post_chat(&app, "second question").await.0, StatusCode::OK);
         graph_settled(&state).await;
 
-        assert_eq!(fake.calls(), ["ingest conversation-001", "stats"]);
+        assert_eq!(
+            fake.calls(),
+            ["ingest conversation-001", "never-extract 1", "stats"],
+            "a guest's episodes are closed to any later extraction"
+        );
         assert!(fake.extracted().is_empty(), "a guest is never extracted");
     }
 
@@ -9349,9 +9353,14 @@ mod session_cleanup_e2e {
 
     /// A guest session idle well past the session ttl, with one message.
     async fn stale_session(state: &Arc<AppState>) {
+        stale_session_of(state, "guest:stale").await;
+    }
+
+    /// The session `key`, idle well past the session ttl, with one message.
+    async fn stale_session_of(state: &Arc<AppState>, key: &str) {
         let session = state
             .session_store
-            .get_or_create_by_key("guest:stale", "chat", "stale")
+            .get_or_create_by_key(key, "chat", "stale")
             .await;
         let mut session = session.write().await;
         session.data.messages.push(Message {
@@ -9393,6 +9402,30 @@ mod session_cleanup_e2e {
         let (graph, fake) = crate::graph_service::testing::fake_graph();
         Arc::get_mut(&mut state).unwrap().graph = Some(graph);
         stale_session(&state).await;
+
+        crate::server::setup::cleanup_sessions(&state, true).await;
+
+        assert_eq!(
+            fake.calls(),
+            ["ingest conversation-001", "never-extract 1"],
+            "an expired guest session is episodes only, for good"
+        );
+        assert!(fake.extracted().is_empty(), "a guest is never extracted");
+    }
+
+    #[tokio::test]
+    async fn an_expired_owner_session_is_extracted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = build_state_in(
+            dir.path().to_path_buf(),
+            MockProvider::new(vec![]),
+            ToolRegistry::new(),
+        )
+        .await;
+        assert!(state.config.graph.extract);
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        Arc::get_mut(&mut state).unwrap().graph = Some(graph);
+        stale_session_of(&state, "owner").await;
 
         crate::server::setup::cleanup_sessions(&state, true).await;
 
