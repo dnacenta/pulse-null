@@ -325,6 +325,7 @@ async fn assemble_state(
         graph.as_ref(),
         &hidden_calls,
     );
+    setup::warn_if_recall_loops_through_transcripts(&config, &root_dir);
     let state = Arc::new(AppState {
         config: config.clone(),
         provider,
@@ -349,6 +350,7 @@ async fn assemble_state(
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
         ledger,
+        recall: super::turn_recall(graph.as_ref()),
         graph,
         turns,
         receipts,

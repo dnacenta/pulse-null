@@ -21,10 +21,18 @@
 //! - **In order.** One request at a time, as they arrived: an archive queued
 //!   for ingest is in the store before any later request runs, and every
 //!   request waits behind the whole-archive ingests queued before it.
-//! - **Only ingest and feedback never wait.** [`GraphHandle::ingest`] and
-//!   [`GraphHandle::record_feedback`] only try to queue; a full queue is a
-//!   WARN and the request is dropped (an archive stays on disk, not
-//!   ingested). Every other request waits for its answer.
+//! - **Only ingest, feedback and recall never wait for room.**
+//!   [`GraphHandle::ingest`] and [`GraphHandle::record_feedback`] only try
+//!   to queue; a full queue is a WARN and the request is dropped (an archive
+//!   stays on disk, not ingested). [`GraphHandle::recall_episodes`] is
+//!   answered [`GraphServiceError::Busy`] instead, and a conversation turn
+//!   waits for recall at most [`RECALL_DEADLINE`] in all ([`TurnRecall`]); a
+//!   recall whose caller stopped waiting is dropped unserved. Every other
+//!   request waits for room and for its answer.
+//! - **A few recalls at a time.** A pulse has at most
+//!   [`MAX_RECALLS_IN_FLIGHT`] recalls queued or served; another asked
+//!   meanwhile is [`GraphServiceError::RecallsWaiting`] at once. Recalls
+//!   whose turns gave up cannot fill the queue and push out an ingest.
 //! - **Deadlines.** An operation gets 30 s (ingest, the syncs and opening the
 //!   store get 300 s). One that runs past it is answered with a timeout, and
 //!   the store is dropped and reopened on the next request; so is a store
@@ -44,6 +52,10 @@
 //! - **Complete ingests are recorded** in the pulse's ingest ledger, which
 //!   the boot catch-up reads ([`crate::graph_ingest`]): all chunks written,
 //!   and for an untrusted archive its never-extract mark made.
+//! - **Every ingest records its author** in the pulse's author record
+//!   ([`crate::graph_authors`]), from the archive's header, before any of its
+//!   episodes can be recalled; a turn recalls only what its sender may see
+//!   ([`TurnRecall`]).
 //! - **The pulse's own mode.** A pulse whose `pulse-null.toml` says
 //!   `[graph] mode = "server"` never gets an embedded store: a
 //!   `.recall-echo.toml` that is missing, unreadable or not in server mode
@@ -60,7 +72,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -73,8 +85,9 @@ use recall_echo::graph::{GraphMemory, IngestContext};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Config;
+use crate::graph_authors::{ArchiveAuthors, Audience, Authorship};
 use crate::graph_extract::GraphExtractor;
-use crate::graph_ingest::IngestLedger;
+use crate::graph_ingest::{IngestLedger, HEADER_BYTES};
 use crate::tools::graph_query::GraphQueryMode;
 
 /// Requests waiting beyond the one being served.
@@ -182,6 +195,15 @@ pub enum GraphServiceError {
     /// (said once at WARN).
     #[error("the graph service has stopped")]
     Stopped,
+    /// The queue was full and the caller does not wait for room. Nothing
+    /// logs it.
+    #[error("the graph queue is full")]
+    Busy,
+    /// The pulse already has [`MAX_RECALLS_IN_FLIGHT`] recalls queued or
+    /// served: ordinary when turns overlap, or one gave up behind an ingest.
+    /// Nothing logs it.
+    #[error("{MAX_RECALLS_IN_FLIGHT} recalls are already waiting on the graph")]
+    RecallsWaiting,
 }
 
 impl GraphServiceError {
@@ -189,7 +211,7 @@ impl GraphServiceError {
     /// it at debug, so an outage is not a WARN per request.
     #[must_use]
     pub fn is_reported(&self) -> bool {
-        !matches!(self, Self::Failed(_))
+        !matches!(self, Self::Failed(_) | Self::Busy | Self::RecallsWaiting)
     }
 }
 
@@ -221,12 +243,15 @@ pub struct GraphCounts {
     pub episodes: u64,
 }
 
-/// One episode a recall query returned.
-#[allow(dead_code)] // first reader: the /chat recall block, next increment
+/// One episode a recall query returned. `text` is its abstract, else its
+/// overview, else its content.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recalled {
     pub score: f64,
     pub log_number: Option<i64>,
+    /// The label its archive was ingested under: `conversation-NNN` for the
+    /// pulse's own archives, a CLI session id for recall-echo's.
+    pub session_id: String,
     pub id: String,
     pub text: String,
 }
@@ -300,6 +325,8 @@ enum Call {
         query: String,
         limit: usize,
         reply: Reply<Vec<Recalled>>,
+        /// Held while the recall is queued or served.
+        lane: RecallLane,
     },
     Stats {
         reply: Reply<GraphCounts>,
@@ -411,6 +438,38 @@ impl GraphOptions {
     }
 }
 
+/// Recalls a pulse has queued or served at once at most.
+pub const MAX_RECALLS_IN_FLIGHT: usize = 4;
+
+/// One of the pulse's places for a recall in the queue, held until the
+/// request leaves it: served, dropped unserved, or never queued.
+struct RecallLane(Arc<AtomicUsize>);
+
+impl RecallLane {
+    /// A place, unless [`MAX_RECALLS_IN_FLIGHT`] are taken.
+    fn take(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut taken = in_flight.load(Ordering::SeqCst);
+        while taken < MAX_RECALLS_IN_FLIGHT {
+            match in_flight.compare_exchange_weak(
+                taken,
+                taken + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(in_flight))),
+                Err(now) => taken = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for RecallLane {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A pulse's way into its graph. Cheap to clone; the service thread ends
 /// once every handle is gone.
 #[derive(Clone)]
@@ -419,6 +478,9 @@ pub struct GraphHandle {
     extraction: ExtractionQueue,
     health: Arc<Health>,
     ledger: Option<Arc<IngestLedger>>,
+    authors: Option<Arc<ArchiveAuthors>>,
+    /// Recalls queued or served now; shared by every clone.
+    recalls_in_flight: Arc<AtomicUsize>,
 }
 
 /// A handle that does not keep the service alive, for the extractor: the
@@ -443,24 +505,27 @@ impl GraphHandle {
             .graph
             .auto_ingest
             .then(|| Arc::new(IngestLedger::open(root_dir)));
-        Some(Self::spawn_with_ledger(
+        let authors = Arc::new(ArchiveAuthors::open(root_dir));
+        Some(Self::spawn_with_records(
             root_dir.join("memory").join("graph"),
             GraphOptions::of(config),
             ledger,
+            Some(authors),
         ))
     }
 
     /// Start the service for the store at `graph_dir`, keeping no ingest
-    /// ledger.
+    /// ledger and no author record.
     #[cfg(test)]
     pub(crate) fn spawn(graph_dir: PathBuf, options: GraphOptions) -> Self {
-        Self::spawn_with_ledger(graph_dir, options, None)
+        Self::spawn_with_records(graph_dir, options, None, None)
     }
 
-    fn spawn_with_ledger(
+    fn spawn_with_records(
         graph_dir: PathBuf,
         options: GraphOptions,
         ledger: Option<Arc<IngestLedger>>,
+        authors: Option<Arc<ArchiveAuthors>>,
     ) -> Self {
         let cache_dir = model_cache_dir(&graph_dir);
         Self::start(
@@ -474,6 +539,7 @@ impl GraphHandle {
                 deadlines: DEADLINES,
                 store_path: graph_dir,
                 ledger,
+                authors,
             },
         )
     }
@@ -484,11 +550,18 @@ impl GraphHandle {
         self.ledger.clone()
     }
 
+    /// The pulse's author record, when it keeps one.
+    #[must_use]
+    pub fn archive_authors(&self) -> Option<Arc<ArchiveAuthors>> {
+        self.authors.clone()
+    }
+
     fn start<O: Opener + Send + 'static>(opener: O, settings: Settings) -> Self {
         let (requests, inbox) = mpsc::channel(QUEUE_CAPACITY);
         let extraction = ExtractionQueue::default();
         let health = Arc::new(Health::default());
         let ledger = settings.ledger.clone();
+        let authors = settings.authors.clone();
         let service = ServiceParts {
             extraction: Arc::clone(&extraction),
             health: Arc::clone(&health),
@@ -512,6 +585,8 @@ impl GraphHandle {
             extraction,
             health,
             ledger,
+            authors,
+            recalls_in_flight: Arc::default(),
         }
     }
 
@@ -584,17 +659,22 @@ impl GraphHandle {
         tokio::time::timeout(budget, close).await.unwrap_or(false)
     }
 
-    /// The `limit` episodes closest to `query`.
-    #[allow(dead_code)] // first caller: the /chat recall block, next increment
+    /// The `limit` episodes closest to `query`. Never waits for room: a full
+    /// queue is [`GraphServiceError::Busy`] at once, and
+    /// [`MAX_RECALLS_IN_FLIGHT`] recalls already waiting is
+    /// [`GraphServiceError::RecallsWaiting`].
     pub async fn recall_episodes(
         &self,
         query: String,
         limit: usize,
     ) -> Result<Vec<Recalled>, GraphServiceError> {
-        ask(&self.requests, &self.health, |reply| Call::RecallEpisodes {
+        let lane =
+            RecallLane::take(&self.recalls_in_flight).ok_or(GraphServiceError::RecallsWaiting)?;
+        ask_now(&self.requests, &self.health, |reply| Call::RecallEpisodes {
             query,
             limit,
             reply,
+            lane,
         })
         .await
     }
@@ -686,6 +766,163 @@ impl WeakGraphHandle {
     }
 }
 
+// ── Recall for a conversation turn ───────────────────────────────────────
+
+/// Longest a conversation turn waits for recall, queueing included.
+pub const RECALL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// What a recall answers, boxed so a source can be a trait object.
+pub type RecallFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<Recalled>, GraphServiceError>> + Send + 'a>>;
+
+/// Where a conversation turn recalls episodes from: the pulse's graph.
+pub trait RecallSource: Send + Sync {
+    /// The `limit` episodes closest to `query`. Never waits for room in a
+    /// queue.
+    fn recall_episodes(&self, query: String, limit: usize) -> RecallFuture<'_>;
+}
+
+impl RecallSource for GraphHandle {
+    fn recall_episodes(&self, query: String, limit: usize) -> RecallFuture<'_> {
+        Box::pin(GraphHandle::recall_episodes(self, query, limit))
+    }
+}
+
+/// What a conversation turn asks recall for.
+#[derive(Debug, Clone)]
+pub struct RecallAsk {
+    pub query: String,
+    /// Whose turn it is: what it may recall.
+    pub audience: Audience,
+    /// Episodes kept at most, best first.
+    pub limit: usize,
+    /// The turn just queued an archive for ingest ahead of this recall, so
+    /// missing the deadline is expected: said at debug, not as an outage.
+    pub behind_ingest: bool,
+}
+
+/// Candidates asked of the graph for each episode a turn keeps: the ones
+/// its sender may not see are dropped after the search.
+const CANDIDATES_PER_KEPT: usize = 4;
+
+/// Recall as a conversation turn asks for it: answered within the deadline
+/// or not at all, and only what the turn's sender may see. The deadline
+/// covers the whole request, queueing and filtering included, so a boot
+/// catch-up, queued ingests or an embedding running on the graph thread
+/// cost the turn its recalled memory, never its reply.
+pub struct TurnRecall {
+    source: Arc<dyn RecallSource>,
+    authors: Arc<ArchiveAuthors>,
+    deadline: Duration,
+    /// Recall missed (late, queue full, failed) and has not answered in
+    /// time since. Said once per outage.
+    missing: AtomicBool,
+}
+
+impl TurnRecall {
+    #[must_use]
+    pub fn new(source: Arc<dyn RecallSource>, authors: Arc<ArchiveAuthors>) -> Self {
+        Self::with_deadline(source, authors, RECALL_DEADLINE)
+    }
+
+    #[must_use]
+    pub fn with_deadline(
+        source: Arc<dyn RecallSource>,
+        authors: Arc<ArchiveAuthors>,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            source,
+            authors,
+            deadline,
+            missing: AtomicBool::new(false),
+        }
+    }
+
+    /// The episodes closest to the query that the audience may see, best
+    /// first, at most `limit`; none when recall did not answer within the
+    /// deadline, found the queue full or failed.
+    pub async fn episodes(&self, ask: RecallAsk) -> Vec<Recalled> {
+        let RecallAsk {
+            query,
+            audience,
+            limit,
+            behind_ingest,
+        } = ask;
+        let candidates = limit.saturating_mul(CANDIDATES_PER_KEPT);
+        let answer =
+            tokio::time::timeout(self.deadline, self.admitted(query, candidates, audience)).await;
+        match answer {
+            Ok(Ok(found)) => {
+                if self.missing.swap(false, Ordering::SeqCst) {
+                    tracing::info!("[recall] answering in time again");
+                }
+                crate::recall_block::best_first(found, limit)
+            }
+            Ok(Err(GraphServiceError::Busy)) => {
+                self.missed(&GraphServiceError::Busy.to_string());
+                Vec::new()
+            }
+            Ok(Err(e @ GraphServiceError::RecallsWaiting)) => {
+                tracing::debug!("[recall] none: {e}");
+                Vec::new()
+            }
+            Ok(Err(e)) if e.is_reported() => {
+                tracing::debug!("[recall] none: {e}");
+                Vec::new()
+            }
+            Ok(Err(e)) => {
+                self.missed(&format!("recall failed: {e}"));
+                Vec::new()
+            }
+            Err(_) if behind_ingest => {
+                tracing::debug!(
+                    "[recall] none: no answer within {} ms, behind the archive this turn's \
+                     reset queued for ingest",
+                    self.deadline.as_millis()
+                );
+                Vec::new()
+            }
+            Err(_) => {
+                self.missed(&format!(
+                    "the graph did not answer within {} ms",
+                    self.deadline.as_millis()
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// The `candidates` closest episodes, less those `audience` may not
+    /// see. The author record may read archive headers: off the async
+    /// workers.
+    async fn admitted(
+        &self,
+        query: String,
+        candidates: usize,
+        audience: Audience,
+    ) -> Result<Vec<Recalled>, GraphServiceError> {
+        let found = self.source.recall_episodes(query, candidates).await?;
+        let authors = Arc::clone(&self.authors);
+        tokio::task::spawn_blocking(move || authors.admit(found, &audience))
+            .await
+            .map_err(|e| {
+                GraphServiceError::Failed(format!("sorting recalled episodes by author: {e}"))
+            })
+    }
+
+    fn missed(&self, why: &str) {
+        if self.missing.swap(true, Ordering::SeqCst) {
+            tracing::debug!("[recall] none: {why}");
+        } else {
+            tracing::warn!(
+                "[recall] {why}; turns go on without recalled memory until recall answers in \
+                 time again"
+            );
+        }
+    }
+}
+
 /// Send the call built around a fresh reply channel; wait for the answer.
 /// A reply dropped while the service still runs was dropped by a panic.
 async fn ask<T>(
@@ -700,6 +937,35 @@ async fn ask<T>(
         health.stopped(&format!("{kind} not served"));
         return Err(GraphServiceError::Stopped);
     }
+    answer_of(requests, health, kind, answer).await
+}
+
+/// [`ask`] for a caller that cannot wait for room in the queue.
+async fn ask_now<T>(
+    requests: &mpsc::Sender<Request>,
+    health: &Health,
+    call: impl FnOnce(Reply<T>) -> Call,
+) -> Result<T, GraphServiceError> {
+    let (reply, answer) = oneshot::channel();
+    let call = call(reply);
+    let kind = call.kind();
+    match requests.try_send(Request::Call(call)) {
+        Ok(()) => answer_of(requests, health, kind, answer).await,
+        Err(mpsc::error::TrySendError::Full(_)) => Err(GraphServiceError::Busy),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            health.stopped(&format!("{kind} not served"));
+            Err(GraphServiceError::Stopped)
+        }
+    }
+}
+
+/// Wait for the answer to a queued call of `kind`.
+async fn answer_of<T>(
+    requests: &mpsc::Sender<Request>,
+    health: &Health,
+    kind: &str,
+    answer: oneshot::Receiver<Result<T, GraphServiceError>>,
+) -> Result<T, GraphServiceError> {
     match answer.await {
         Ok(result) => result,
         Err(_) if requests.is_closed() => {
@@ -939,6 +1205,8 @@ struct Settings {
     /// Which session archives have been ingested; `None` when nothing is
     /// ingested automatically.
     ledger: Option<Arc<IngestLedger>>,
+    /// Who wrote each ingested archive; `None` when nothing is recorded.
+    authors: Option<Arc<ArchiveAuthors>>,
 }
 
 /// What the service shares with its handles.
@@ -962,6 +1230,7 @@ struct Service<O: Opener> {
     logged: HashSet<StoreFailure>,
     store_path: PathBuf,
     ledger: Option<Arc<IngestLedger>>,
+    authors: Option<Arc<ArchiveAuthors>>,
     parts: ServiceParts,
 }
 
@@ -977,6 +1246,7 @@ impl<O: Opener> Service<O> {
             logged: HashSet::new(),
             store_path: settings.store_path,
             ledger: settings.ledger,
+            authors: settings.authors,
             parts,
         }
     }
@@ -1040,12 +1310,22 @@ impl<O: Opener> Service<O> {
                 query,
                 limit,
                 reply,
+                lane,
             } => {
+                // Its turn went on without it: embedding the query now
+                // would only delay what is queued behind.
+                if reply.is_closed() {
+                    tracing::debug!("graph: recall dropped, its caller stopped waiting");
+                    return;
+                }
                 let result = self
                     .run_op(true, quick, |store| {
                         Box::pin(store.episodes_like(query, limit))
                     })
                     .await;
+                // Free before answering, so the caller's next recall finds
+                // the lane open.
+                drop(lane);
                 let _ = reply.send(result);
             }
             Call::Stats { reply } => {
@@ -1217,6 +1497,7 @@ impl<O: Opener> Service<O> {
             }
         };
         let label = archive.label.clone();
+        self.record_author(&archive, extraction);
         let long = self.deadlines.long;
         let result = self
             .run_op(true, long, |store| Box::pin(store.write_episodes(archive)))
@@ -1231,6 +1512,25 @@ impl<O: Opener> Service<O> {
         if complete {
             self.record_ingested(&label);
         }
+    }
+
+    /// Record who wrote `archive`, from its header, before any of its
+    /// episodes can be recalled: as the caller sent it, never more trusted
+    /// than a guest when it is never to be extracted.
+    fn record_author(&self, archive: &ArchiveText, extraction: Extraction) {
+        let (Some(authors), Some(log_number)) = (&self.authors, archive.label.log_number) else {
+            return;
+        };
+        // Recall admits an episode only under the label the pulse writes for
+        // its log; another name for the same number is not this archive.
+        if archive.label.name != crate::graph_authors::archive_label(log_number) {
+            return;
+        }
+        let head = crate::utils::safe_truncate(&archive.text, HEADER_BYTES as usize);
+        let authorship = crate::graph_ingest::archive_authorship(head)
+            .unwrap_or_else(Authorship::untrusted)
+            .capped(extraction);
+        authors.record(log_number, authorship);
     }
 
     /// Record a fully ingested (and, for `Never`, closed) archive in the
@@ -1474,11 +1774,22 @@ impl Store for GraphMemory {
 
 fn recalled(hit: EpisodeSearchResult) -> Recalled {
     let id = hit.episode.id_string();
+    let episode = hit.episode;
+    let text = [
+        Some(episode.abstract_text),
+        episode.overview,
+        episode.content,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|text| !text.trim().is_empty())
+    .unwrap_or_default();
     Recalled {
         score: hit.score,
-        log_number: hit.episode.log_number,
+        log_number: episode.log_number,
+        session_id: episode.session_id,
         id,
-        text: hit.episode.content.unwrap_or(hit.episode.abstract_text),
+        text,
     }
 }
 
@@ -1710,6 +2021,7 @@ pub(crate) mod testing {
             deadlines: DEADLINES,
             store_path: PathBuf::from(FAKE_STORE),
             ledger: None,
+            authors: None,
         }
     }
 
@@ -1740,6 +2052,86 @@ pub(crate) mod testing {
         })
     }
 
+    /// A recall source for turn tests: answers after a delay, and keeps the
+    /// queries it was asked.
+    pub(crate) struct FakeRecall {
+        answer: Result<Vec<Recalled>, GraphServiceError>,
+        delay: Duration,
+        /// Delays for the next calls, in order; then `delay`.
+        delays: Mutex<VecDeque<Duration>>,
+        queries: Mutex<Vec<String>>,
+        limits: Mutex<Vec<usize>>,
+    }
+
+    impl FakeRecall {
+        /// Answers `items` at once.
+        pub(crate) fn answering(items: Vec<Recalled>) -> Self {
+            Self::slow(Duration::ZERO, items)
+        }
+
+        /// Answers `items` after `delay`.
+        pub(crate) fn slow(delay: Duration, items: Vec<Recalled>) -> Self {
+            Self {
+                answer: Ok(items),
+                delay,
+                delays: Mutex::new(VecDeque::new()),
+                queries: Mutex::new(Vec::new()),
+                limits: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Answers `items` after each of `delays` in turn, then at once.
+        pub(crate) fn paced(delays: Vec<Duration>, items: Vec<Recalled>) -> Self {
+            let fake = Self::answering(items);
+            fake.delays.lock().unwrap().extend(delays);
+            fake
+        }
+
+        /// Answers `error` at once.
+        pub(crate) fn failing(error: GraphServiceError) -> Self {
+            Self {
+                answer: Err(error),
+                ..Self::answering(Vec::new())
+            }
+        }
+
+        pub(crate) fn queries(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
+        }
+
+        /// How many episodes each call asked for.
+        pub(crate) fn limits(&self) -> Vec<usize> {
+            self.limits.lock().unwrap().clone()
+        }
+    }
+
+    impl RecallSource for FakeRecall {
+        fn recall_episodes(&self, query: String, limit: usize) -> RecallFuture<'_> {
+            self.queries.lock().unwrap().push(query);
+            self.limits.lock().unwrap().push(limit);
+            let delay = self
+                .delays
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(self.delay);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                self.answer.clone()
+            })
+        }
+    }
+
+    /// A fake graph service that keeps `authors`.
+    pub(crate) fn fake_graph_with_authors(
+        authors: Arc<ArchiveAuthors>,
+    ) -> (GraphHandle, Arc<FakeGraph>) {
+        fake_graph_with(Settings {
+            authors: Some(authors),
+            ..settings()
+        })
+    }
+
     /// A handle whose graph thread died.
     pub(super) fn dead_graph() -> GraphHandle {
         let (requests, _inbox) = mpsc::channel(1);
@@ -1750,6 +2142,8 @@ pub(crate) mod testing {
             extraction: ExtractionQueue::default(),
             health,
             ledger: None,
+            authors: None,
+            recalls_in_flight: Arc::default(),
         }
     }
 }
@@ -1769,24 +2163,7 @@ mod tests {
     /// WARN lines logged while `run` drives a fresh current-thread runtime.
     /// Handles started inside log here too, from their own thread.
     fn warnings_of(run: impl Future<Output = ()>) -> String {
-        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = Arc::clone(&buf);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .with_writer(move || LogSink(Arc::clone(&sink)))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run);
-        });
-        let text = buf.lock().unwrap().clone();
-        String::from_utf8(text).unwrap()
+        logs_of(tracing::Level::WARN, run)
     }
 
     struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -2589,6 +2966,434 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    fn hit(
+        abstract_text: &str,
+        overview: Option<&str>,
+        content: Option<&str>,
+    ) -> EpisodeSearchResult {
+        let episode = serde_json::from_value(serde_json::json!({
+            "id": "episode:abc",
+            "session_id": "conversation-012",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "abstract": abstract_text,
+            "overview": overview,
+            "content": content,
+            "log_number": 12,
+        }))
+        .unwrap();
+        EpisodeSearchResult {
+            episode,
+            score: 0.8,
+            distance: 0.2,
+        }
+    }
+
+    #[test]
+    fn a_recalled_episode_reads_its_abstract_then_overview_then_content() {
+        let text = |a: &str, o: Option<&str>, c: Option<&str>| recalled(hit(a, o, c)).text;
+        assert_eq!(text("the gist", Some("more"), Some("all")), "the gist");
+        assert_eq!(text(" ", Some("more"), Some("all")), "more");
+        assert_eq!(text("", None, Some("all")), "all");
+        assert_eq!(text("", Some("\n"), None), "");
+        let one = recalled(hit("gist", None, None));
+        assert_eq!(
+            (
+                one.score,
+                one.log_number,
+                one.session_id.as_str(),
+                one.id.as_str()
+            ),
+            (0.8, Some(12), "conversation-012", "episode:abc")
+        );
+    }
+
+    /// Recall never waits for room in the queue.
+    #[tokio::test]
+    async fn a_recall_that_finds_the_queue_full_is_busy_at_once() {
+        let (graph, fake) = fake_graph();
+        fake.hold_stats();
+        let held = tokio::spawn({
+            let graph = graph.clone();
+            async move { graph.stats().await }
+        });
+        fake.stats_started().await;
+        for n in 0..QUEUE_CAPACITY {
+            let queued = graph.record_feedback(feedback(&format!("turn-{n}")));
+            assert_eq!(queued, Enqueued::Queued);
+        }
+
+        let asked = Instant::now();
+        let answer = graph.recall_episodes("hello".into(), 8).await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "try_send never waits"
+        );
+        assert_eq!(answer, Err(GraphServiceError::Busy));
+
+        fake.release();
+        held.await.unwrap().unwrap();
+        graph.stats().await.unwrap();
+        assert!(!fake.calls().iter().any(|c| c.starts_with("recall")));
+    }
+
+    /// A recall given up on keeps its place until the graph thread reaches
+    /// it. Up to four overlap; a fifth is refused at once, so turns that give
+    /// up cannot fill the queue. A place opens again once its recall is
+    /// passed.
+    #[tokio::test]
+    async fn a_pulse_has_four_recalls_in_the_queue_at_most() {
+        let (graph, fake) = fake_graph();
+        fake.hold_stats();
+        let held = tokio::spawn({
+            let graph = graph.clone();
+            async move { graph.stats().await }
+        });
+        fake.stats_started().await;
+
+        for n in 0..MAX_RECALLS_IN_FLIGHT {
+            let given_up = tokio::time::timeout(
+                Duration::from_millis(20),
+                graph.recall_episodes(format!("given up {n}"), 8),
+            )
+            .await;
+            assert!(given_up.is_err(), "the held graph cannot answer");
+        }
+        for _ in 0..3 {
+            let asked = Instant::now();
+            let another = graph.recall_episodes("meanwhile".into(), 8).await;
+            assert_eq!(another, Err(GraphServiceError::RecallsWaiting));
+            assert!(asked.elapsed() < Duration::from_secs(1));
+        }
+
+        fake.release();
+        held.await.unwrap().unwrap();
+        graph.stats().await.unwrap();
+        assert_eq!(
+            graph.recall_episodes("after".into(), 8).await,
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            fake.calls(),
+            ["stats", "stats", "recall after"],
+            "the recalls given up on were passed over unserved"
+        );
+    }
+
+    #[test]
+    fn busy_is_not_an_error_the_service_logged() {
+        assert!(!GraphServiceError::Busy.is_reported());
+        assert!(!GraphServiceError::RecallsWaiting.is_reported());
+        assert!(!GraphServiceError::Failed("x".into()).is_reported());
+        assert!(GraphServiceError::Stopped.is_reported());
+    }
+
+    /// Answers each recall with the next of its answers.
+    struct Answers(
+        std::sync::Mutex<std::collections::VecDeque<Result<Vec<Recalled>, GraphServiceError>>>,
+    );
+
+    impl RecallSource for Answers {
+        fn recall_episodes(&self, _query: String, _limit: usize) -> RecallFuture<'_> {
+            let answer = self.0.lock().unwrap().pop_front().unwrap_or(Ok(Vec::new()));
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// Overlapping turns are ordinary: recalls already waiting are said at
+    /// debug and leave the outage state alone, so a real miss after them
+    /// still warns.
+    #[test]
+    fn recalls_already_waiting_are_not_an_outage() {
+        let logs = logs_of(tracing::Level::DEBUG, async {
+            let answers = [
+                Err(GraphServiceError::RecallsWaiting),
+                Err(GraphServiceError::RecallsWaiting),
+                Err(GraphServiceError::Busy),
+            ];
+            let source = Answers(std::sync::Mutex::new(answers.into_iter().collect()));
+            let recall = TurnRecall::new(Arc::new(source), no_authors());
+            for _ in 0..3 {
+                assert!(recall.episodes(ask("q")).await.is_empty());
+            }
+        });
+        let warnings: Vec<&str> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "{logs}");
+        assert!(warnings[0].contains("queue is full"), "{logs}");
+        assert_eq!(
+            logs.matches("recalls are already waiting on the graph")
+                .count(),
+            2,
+            "{logs}"
+        );
+    }
+
+    /// The deadline holds while the graph thread is busy with another
+    /// request; the recalls given up on are never served, and the outage is
+    /// one WARN.
+    #[test]
+    fn a_turn_recall_gives_up_at_its_deadline_while_the_graph_is_busy() {
+        let mut answers = Vec::new();
+        let mut calls = Vec::new();
+        let warnings = warnings_of(async {
+            let (graph, fake) = fake_graph();
+            let recall = TurnRecall::with_deadline(
+                Arc::new(graph.clone()),
+                no_authors(),
+                Duration::from_millis(100),
+            );
+            fake.hold_stats();
+            let held = tokio::spawn({
+                let graph = graph.clone();
+                async move { graph.stats().await }
+            });
+            fake.stats_started().await;
+            for _ in 0..2 {
+                let asked = Instant::now();
+                answers.push(recall.episodes(ask("while busy")).await);
+                assert!(
+                    asked.elapsed() < Duration::from_secs(1),
+                    "{:?}",
+                    asked.elapsed()
+                );
+            }
+
+            fake.release();
+            held.await.unwrap().unwrap();
+            graph.stats().await.unwrap();
+            answers.push(recall.episodes(ask("in time")).await);
+            calls = fake.calls();
+        });
+        assert!(answers.iter().all(Vec::is_empty), "{answers:?}");
+        assert_eq!(answers.len(), 3);
+        assert_eq!(calls, ["stats", "stats", "recall in time"]);
+        assert_eq!(
+            warnings.matches("did not answer within 100 ms").count(),
+            1,
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_is_a_miss_said_once_and_an_error_the_service_logged_is_quiet() {
+        use super::testing::FakeRecall;
+        let warnings = warnings_of(async {
+            let busy = TurnRecall::new(
+                Arc::new(FakeRecall::failing(GraphServiceError::Busy)),
+                no_authors(),
+            );
+            assert!(busy.episodes(ask("q")).await.is_empty());
+            assert!(busy.episodes(ask("q")).await.is_empty());
+            let uncached = TurnRecall::new(
+                Arc::new(FakeRecall::failing(GraphServiceError::ModelNotCached(
+                    PathBuf::from("/models"),
+                ))),
+                no_authors(),
+            );
+            assert!(uncached.episodes(ask("q")).await.is_empty());
+            let failing = TurnRecall::new(
+                Arc::new(FakeRecall::failing(GraphServiceError::Failed(
+                    "bad query".into(),
+                ))),
+                no_authors(),
+            );
+            assert!(failing.episodes(ask("q")).await.is_empty());
+        });
+        assert_eq!(warnings.matches("queue is full").count(), 1, "{warnings}");
+        assert!(!warnings.contains("not cached"), "{warnings}");
+        assert_eq!(
+            warnings.matches("recall failed: bad query").count(),
+            1,
+            "{warnings}"
+        );
+    }
+
+    /// An author record that knows no archive, over a pulse with none.
+    fn no_authors() -> Arc<ArchiveAuthors> {
+        let root = tempfile::tempdir().unwrap();
+        Arc::new(ArchiveAuthors::open(root.path()))
+    }
+
+    /// An owner's ask for `query`, eight episodes, no reset ahead of it.
+    fn ask(query: &str) -> RecallAsk {
+        RecallAsk {
+            query: query.to_string(),
+            audience: Audience::Owner,
+            limit: 8,
+            behind_ingest: false,
+        }
+    }
+
+    /// Log lines at `level` and above while `run` drives a fresh
+    /// current-thread runtime.
+    fn logs_of(level: tracing::Level, run: impl Future<Output = ()>) -> String {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run);
+        });
+        let text = buf.lock().unwrap().clone();
+        String::from_utf8(text).unwrap()
+    }
+
+    fn recalled_episode(score: f64, log: i64) -> Recalled {
+        Recalled {
+            score,
+            log_number: Some(log),
+            session_id: crate::graph_authors::archive_label(u32::try_from(log).unwrap()),
+            id: format!("episode:{log}"),
+            text: format!("episode {log}"),
+        }
+    }
+
+    /// The graph is asked for four candidates per episode kept; those the
+    /// sender may not see are dropped, and the best eight of the rest are
+    /// kept in the block's order.
+    #[tokio::test]
+    async fn a_turn_recall_keeps_the_best_eight_its_sender_may_see() {
+        let root = tempfile::tempdir().unwrap();
+        let authors = Arc::new(ArchiveAuthors::open(root.path()));
+        for log in 1..=30 {
+            let authorship = if log % 3 == 0 {
+                crate::graph_authors::Authorship::of(
+                    crate::graph_authors::AuthorClass::Guest,
+                    Some("guest:dee"),
+                )
+            } else {
+                crate::graph_authors::Authorship::of(
+                    crate::graph_authors::AuthorClass::Owner,
+                    Some("owner"),
+                )
+            };
+            authors.record(log, authorship);
+        }
+        let found: Vec<Recalled> = (1..=30)
+            .map(|log| recalled_episode(log as f64 / 100.0, log))
+            .collect();
+        let source = Arc::new(super::testing::FakeRecall::answering(found));
+        let recall = TurnRecall::new(source.clone(), Arc::clone(&authors));
+
+        let owner = recall.episodes(ask("q")).await;
+        let logs: Vec<i64> = owner.iter().filter_map(|r| r.log_number).collect();
+        assert_eq!(logs, [29, 28, 26, 25, 23, 22, 20, 19]);
+        assert_eq!(source.limits(), [32]);
+
+        let dee = recall
+            .episodes(RecallAsk {
+                audience: Audience::Own("guest:dee".into()),
+                ..ask("q")
+            })
+            .await;
+        let logs: Vec<i64> = dee.iter().filter_map(|r| r.log_number).collect();
+        assert_eq!(logs, [30, 27, 24, 21, 18, 15, 12, 9]);
+    }
+
+    /// Q3: a reset's ingest is queued ahead of the turn's recall, so a miss
+    /// then is expected: debug, not the outage WARN, and the outage state
+    /// is left alone.
+    #[test]
+    fn a_deadline_missed_behind_a_reset_ingest_is_not_a_warning() {
+        let logs = logs_of(tracing::Level::DEBUG, async {
+            let source = Arc::new(super::testing::FakeRecall::slow(
+                Duration::from_secs(30),
+                Vec::new(),
+            ));
+            let recall = TurnRecall::with_deadline(source, no_authors(), Duration::from_millis(50));
+            let behind = RecallAsk {
+                behind_ingest: true,
+                ..ask("q")
+            };
+            assert!(recall.episodes(behind.clone()).await.is_empty());
+            assert!(recall.episodes(behind).await.is_empty());
+            assert!(recall.episodes(ask("q")).await.is_empty());
+        });
+        let warnings: Vec<&str> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "only the plain miss warns: {logs}");
+        assert!(
+            warnings[0].contains("did not answer within 50 ms"),
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches("behind the archive this turn's reset queued")
+                .count(),
+            2,
+            "{logs}"
+        );
+    }
+
+    fn headed_archive(dir: &Path, log: u32, trigger: &str, key: &str) -> PathBuf {
+        let path = dir.join(format!("conversation-{log:03}.md"));
+        std::fs::write(
+            &path,
+            format!(
+                "---\nlog: {log}\ntrigger: {trigger}\nchannel: chat\npulse: \"Echo\"\n\
+                 session_key: \"{key}\"\nmessage_count: 2\n---\n\n### D\n\nhello\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Q1: every ingest records the archive's author from its header, never
+    /// above a guest's class when the caller sent it never to be extracted.
+    #[tokio::test]
+    async fn an_ingest_records_the_archives_author_from_its_header() {
+        use crate::graph_authors::{AuthorClass, Authorship};
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let authors = Arc::new(ArchiveAuthors::open(root.path()));
+        let (graph, _fake) = super::testing::fake_graph_with_authors(Arc::clone(&authors));
+
+        let owner = headed_archive(dir.path(), 1, "session-reset", "owner");
+        graph.ingest_and_wait(owner, Extraction::Now).await;
+        let guest = headed_archive(dir.path(), 2, "session-expired", "guest:dee");
+        graph.ingest_and_wait(guest, Extraction::Now).await;
+        let owner_sent_never = headed_archive(dir.path(), 3, "session-reset", "owner");
+        graph
+            .ingest_and_wait(owner_sent_never, Extraction::Never)
+            .await;
+        let task = headed_archive(dir.path(), 4, "task-end-digest", "owner");
+        graph.ingest_and_wait(task, Extraction::Later).await;
+        graph
+            .ingest_and_wait(archive(dir.path(), 5), Extraction::Now)
+            .await;
+
+        assert_eq!(
+            authors.recorded(1),
+            Some(Authorship::of(AuthorClass::Owner, Some("owner")))
+        );
+        assert_eq!(
+            authors.recorded(2),
+            Some(Authorship::of(AuthorClass::Guest, Some("guest:dee"))),
+            "the header, not the caller's flag"
+        );
+        assert_eq!(authors.recorded(3), Some(Authorship::untrusted()));
+        assert_eq!(
+            authors.recorded(4),
+            Some(Authorship::of(AuthorClass::Task, None))
+        );
+        assert_eq!(
+            authors.recorded(5),
+            Some(Authorship::untrusted()),
+            "no trigger: not one a live path ingests"
+        );
+        let again = ArchiveAuthors::open(root.path());
+        assert_eq!(
+            again.recorded(1),
+            Some(Authorship::of(AuthorClass::Owner, Some("owner")))
+        );
     }
 
     /// The real store end to end. Opens an embedded store in a temp dir and

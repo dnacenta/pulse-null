@@ -1174,9 +1174,18 @@ pub struct GraphConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub test_addr: Option<String>,
-    /// Inject relevant graph entities into the system prompt
+    /// Recall the episodes closest to each owner's `/chat` message, from
+    /// the owner's sessions, the pulse's own work and authenticated local
+    /// peers only, and put them in a block before it in the current user
+    /// message, for that provider call only. Never stored: the session
+    /// keeps the message without the block. A turn waits for recall at most
+    /// 2 s.
     pub context_injection: bool,
-    /// Maximum tokens for graph context block
+    /// Recall for a guest's or a peer's turn too, from its own earlier
+    /// sessions only.
+    pub context_injection_guests: bool,
+    /// Size cap of the recalled-memory block, header and footer included,
+    /// in tokens of 4 bytes.
     pub context_max_tokens: usize,
     /// Extract entities and relationships from each archive right after it
     /// is ingested, in the background, one archive at a time. Uses the
@@ -1207,7 +1216,8 @@ impl Default for GraphConfig {
             #[cfg(test)]
             test_addr: None,
             data_dir: None,
-            context_injection: true,
+            context_injection: false,
+            context_injection_guests: false,
             context_max_tokens: 500,
             extract: true,
             extract_daily_token_budget: 2_000_000,
@@ -1881,6 +1891,21 @@ mod graph_config_tests {
         let on: GraphConfig = toml::from_str("allow_model_download = true\n").unwrap();
         assert!(on.allow_model_download);
         assert!(on.extract, "the other keys keep their defaults");
+    }
+
+    #[test]
+    fn recall_injection_is_off_for_everyone_unless_turned_on() {
+        let default = GraphConfig::default();
+        assert!(!default.context_injection);
+        assert!(!default.context_injection_guests);
+        assert_eq!(default.context_max_tokens, 500);
+        let absent: GraphConfig = toml::from_str("extract = false\n").unwrap();
+        assert!(!absent.context_injection);
+        assert!(!absent.context_injection_guests);
+        let on: GraphConfig =
+            toml::from_str("context_injection = true\ncontext_injection_guests = true\n").unwrap();
+        assert!(on.context_injection);
+        assert!(on.context_injection_guests);
     }
 }
 

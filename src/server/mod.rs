@@ -82,6 +82,9 @@ pub struct AppState {
     /// store of its own and so runs only against a server. The background
     /// extractor, when there is one, is attached to it.
     pub graph: Option<crate::graph_service::GraphHandle>,
+    /// Where `/chat` turns recall past conversations from, within a
+    /// deadline: the graph above, when there is one.
+    pub recall: Option<crate::graph_service::TurnRecall>,
     /// In-process turns for plugins (PN-110), bound to this state once it
     /// exists. Plugins hold clones; shutdown closes and drains it.
     pub turns: turns::TurnRunner,
@@ -91,6 +94,20 @@ pub struct AppState {
     /// response and stream `done`. The pulse's CLI providers and its graph
     /// extractor count on the same ledger.
     pub hidden_calls: Arc<crate::hidden_calls::HiddenCalls>,
+}
+
+/// What `/chat` turns recall from: the pulse's graph, when it has one, and
+/// its author record, which says what each sender may see.
+#[must_use]
+pub fn turn_recall(
+    graph: Option<&crate::graph_service::GraphHandle>,
+) -> Option<crate::graph_service::TurnRecall> {
+    let graph = graph?;
+    let authors = graph.archive_authors()?;
+    Some(crate::graph_service::TurnRecall::new(
+        Arc::new(graph.clone()),
+        authors,
+    ))
 }
 
 impl AppState {

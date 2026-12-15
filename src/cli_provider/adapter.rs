@@ -465,6 +465,12 @@ pub trait AgentIntegration: Send + Sync {
         Vec::new()
     }
 
+    /// Where this CLI keeps a transcript of every prompt it is sent, when
+    /// the adapter cannot run it without one; `None` when it runs without.
+    fn kept_transcripts(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Where this CLI keeps user-level hooks, if it has such a file.
     fn user_hooks_location(&self, _home: &Path) -> Option<PathBuf> {
         None

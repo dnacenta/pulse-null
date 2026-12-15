@@ -448,6 +448,7 @@ mod tests {
         let integration = adapter.integration();
         assert_eq!(integration.recall_echo_provider(), "codex");
         assert_eq!(integration.instruction_file(), "AGENTS.md");
+        assert_eq!(integration.kept_transcripts(), None, "run with --ephemeral");
     }
 
     #[test]

@@ -128,6 +128,7 @@ async fn assemble_pulse_state(
         graph.as_ref(),
         &hidden_calls,
     );
+    super::setup::warn_if_recall_loops_through_transcripts(&config, &root_dir);
     let state = Arc::new(AppState {
         config: config.clone(),
         provider,
@@ -154,6 +155,7 @@ async fn assemble_pulse_state(
         ledger: Arc::new(crate::ledger::LedgerRing::new(
             crate::ledger::DEFAULT_RING_CAPACITY,
         )),
+        recall: super::turn_recall(graph.as_ref()),
         graph,
         turns,
         receipts,

@@ -376,6 +376,94 @@ async fn ingest_expired_archives(state: &Arc<super::AppState>, archived: Vec<End
     }
 }
 
+// ---- recalled memory and the agent CLI's transcripts ------------------------
+
+/// Whether recall-echo's capture reads the agent CLI's transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TranscriptCapture {
+    Reads,
+    Skips,
+    /// The capture config could not be read: why.
+    Unknown(String),
+}
+
+/// The boot warning for recalled memory that can come back through the
+/// agent CLI's own transcripts: `context_injection` on, a CLI that keeps
+/// every prompt it is sent in `transcripts`, and a recall-echo capture that
+/// reads them, or a capture config that cannot be read. `capture` is asked
+/// only when the rest holds.
+pub(crate) fn transcript_loop_warning(
+    recall_on: bool,
+    transcripts: Option<&str>,
+    capture: impl FnOnce() -> TranscriptCapture,
+) -> Option<String> {
+    let transcripts = transcripts.filter(|_| recall_on)?;
+    let lead = format!(
+        "[graph] context_injection is on, and the agent CLI keeps every prompt it is sent in \
+         {transcripts}, recalled-memory block included"
+    );
+    let loops = "a capture run would archive the block and feed it back into the graph";
+    match capture() {
+        TranscriptCapture::Skips => None,
+        TranscriptCapture::Reads => Some(format!(
+            "{lead}; recall-echo capture in memory/.recall-echo.toml reads those transcripts, so \
+             {loops}. Turn [capture] off there, or leave this CLI out of its sources"
+        )),
+        TranscriptCapture::Unknown(why) => Some(format!(
+            "{lead}; whether recall-echo capture reads them is unknown ({why}), and if it does, \
+             {loops}"
+        )),
+    }
+}
+
+/// Say once, at boot, when recalled memory can loop back into the graph
+/// through the agent CLI's transcripts ([`transcript_loop_warning`]).
+pub fn warn_if_recall_loops_through_transcripts(config: &Config, root_dir: &Path) {
+    let Some(adapter) = config
+        .llm
+        .cli_adapter()
+        .and_then(crate::cli_provider::adapters::by_name)
+    else {
+        return;
+    };
+    let integration = adapter.integration();
+    let recall_on = config.graph.enabled && config.graph.context_injection;
+    let warning = transcript_loop_warning(recall_on, integration.kept_transcripts(), || {
+        transcript_capture(&root_dir.join("memory"), integration.recall_echo_provider())
+    });
+    if let Some(warning) = warning {
+        tracing::warn!("recall: {warning}");
+    }
+}
+
+/// Whether the recall-echo config in `memory_dir`, read with the strict
+/// loader, captures the transcripts of the CLI recall-echo calls `source`.
+/// No file is recall-echo's defaults: capture on, every CLI.
+fn transcript_capture(memory_dir: &Path, source: &str) -> TranscriptCapture {
+    let source = match recall_echo::transcript::Source::from_str_loose(source) {
+        Ok(source) => source,
+        Err(e) => return TranscriptCapture::Unknown(e.to_string()),
+    };
+    match recall_echo::config::try_load_from_dir(memory_dir) {
+        Err(e) => TranscriptCapture::Unknown(e.to_string()),
+        Ok(config)
+            if config.capture.enabled
+                && reads_source(config.capture.sources.as_deref(), source) =>
+        {
+            TranscriptCapture::Reads
+        }
+        Ok(_) => TranscriptCapture::Skips,
+    }
+}
+
+/// No `sources` list is every CLI.
+fn reads_source(
+    sources: Option<&[recall_echo::transcript::Source]>,
+    source: recall_echo::transcript::Source,
+) -> bool {
+    sources.is_none_or(|sources| sources.contains(&source))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +558,73 @@ mod tests {
         )
         .await;
         assert!(outcome.is_err());
+    }
+    // ---- recalled memory and the agent CLI's transcripts ----
+
+    #[test]
+    fn no_transcript_warning_without_recall_or_a_cli_that_keeps_transcripts() {
+        let unasked = || -> TranscriptCapture { panic!("capture asked for nothing") };
+        assert_eq!(transcript_loop_warning(false, Some("~/t"), unasked), None);
+        assert_eq!(transcript_loop_warning(true, None, unasked), None);
+        assert_eq!(
+            transcript_loop_warning(true, Some("~/t"), || TranscriptCapture::Skips),
+            None
+        );
+    }
+
+    #[test]
+    fn a_capture_reading_the_transcripts_or_an_unreadable_config_is_a_warning() {
+        let reads = transcript_loop_warning(true, Some("~/t"), || TranscriptCapture::Reads)
+            .expect("a warning");
+        assert!(reads.contains("~/t"), "{reads}");
+        assert!(reads.contains("feed it back into the graph"), "{reads}");
+        assert!(reads.contains("Turn [capture] off"), "{reads}");
+
+        let unknown = transcript_loop_warning(true, Some("~/t"), || {
+            TranscriptCapture::Unknown("bad toml".into())
+        })
+        .expect("a warning");
+        assert!(unknown.contains("unknown (bad toml)"), "{unknown}");
+    }
+
+    #[test]
+    fn only_the_grok_adapter_keeps_transcripts() {
+        let keeping: Vec<&str> = crate::cli_provider::adapters::NAMES
+            .into_iter()
+            .filter(|name| {
+                crate::cli_provider::adapters::by_name(name)
+                    .is_some_and(|adapter| adapter.integration().kept_transcripts().is_some())
+            })
+            .collect();
+        assert_eq!(keeping, ["grok"]);
+    }
+
+    /// recall-echo's capture section, read the way recall-echo reads it.
+    #[test]
+    fn capture_reads_a_source_it_lists_or_lists_none() {
+        let capture_of = |toml: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(toml) = toml {
+                std::fs::write(dir.path().join(".recall-echo.toml"), toml).unwrap();
+            }
+            transcript_capture(dir.path(), "grok")
+        };
+        assert_eq!(capture_of(None), TranscriptCapture::Reads, "defaults");
+        assert_eq!(
+            capture_of(Some("[capture]\nsources = [\"grok\"]\n")),
+            TranscriptCapture::Reads
+        );
+        assert_eq!(
+            capture_of(Some("[capture]\nsources = [\"codex\"]\n")),
+            TranscriptCapture::Skips
+        );
+        assert_eq!(
+            capture_of(Some("[capture]\nenabled = false\n")),
+            TranscriptCapture::Skips
+        );
+        assert!(matches!(
+            capture_of(Some("[capture]\nenabled = \"maybe\"\n")),
+            TranscriptCapture::Unknown(_)
+        ));
     }
 }
