@@ -4661,8 +4661,8 @@ checksum = "bbc4a4ea2a66a41a1152c4b3d86e8954dc087bdf33af35446e6e176db4e73c8c"
 
 [[package]]
 name = "recall-echo"
-version = "4.6.2"
-source = "git+https://github.com/dnacenta/recall-echo.git?branch=main#33466869322a46d3508e0708aab53d698e32237d"
+version = "6.0.0"
+source = "git+https://github.com/dnacenta/recall-echo.git?tag=v6.0.0#92500c42f0af6a2bf5e5c27ca51126d9c2787487"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4670,12 +4670,15 @@ dependencies = [
  "dirs",
  "fastembed",
  "futures",
+ "hf-hub",
  "libc",
  "pulse-system-types 0.7.0",
  "regex",
  "reqwest",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "sha2",
  "surrealdb",
  "thiserror 2.0.19",
  "tokio",
@@ -5277,6 +5280,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

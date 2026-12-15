@@ -92,6 +92,27 @@ fn pulse_command_sets_cwd_env_and_scrubs() {
         .all(|(k, _)| k != "GROK_REASONING_EFFORT"));
 }
 
+/// Every CLI child, whatever its adapter, gets recall-echo's embedding model
+/// location and offline switch, so its recall-echo loads the same model the
+/// daemon does instead of downloading one. Only those names: the model hub's
+/// token stays out.
+#[test]
+fn embedding_model_variables_reach_every_child() {
+    let names = ["RECALL_ECHO_MODELS_DIR", "HF_HOME", "HF_HUB_OFFLINE"];
+    for key in names {
+        assert!(env_allowed(key, None), "{key} without an adapter");
+        for name in adapters::NAMES {
+            let adapter = adapters::by_name(name).unwrap();
+            assert!(env_allowed(key, Some(adapter.as_ref())), "{key} for {name}");
+        }
+    }
+    assert!(!env_allowed("HF_TOKEN", None));
+    for name in adapters::NAMES {
+        let adapter = adapters::by_name(name).unwrap();
+        assert!(!env_allowed("HF_TOKEN", Some(adapter.as_ref())), "{name}");
+    }
+}
+
 #[test]
 fn provider_resolves_bin_from_override_then_default() {
     let root = tempfile::tempdir().unwrap();

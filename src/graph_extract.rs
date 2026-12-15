@@ -674,6 +674,7 @@ fn may_have_called_a_model(attempt: &Result<ExtractResult, tokio::time::error::E
         | Ok(Err(ExtractArchiveError::ProviderUnavailable(_))) => false,
         Ok(Ok(ExtractOutcome::Extracted(_)))
         | Ok(Err(ExtractArchiveError::AllChunksFailed { .. }))
+        | Ok(Err(ExtractArchiveError::WindowsPending { .. }))
         | Ok(Err(ExtractArchiveError::Recall(_)))
         | Err(_) => true,
     }
@@ -977,6 +978,19 @@ mod tests {
         let unavailable = ExtractArchiveError::ProviderUnavailable("cli not found".into());
         let counts = hidden_calls_after(Err(unavailable)).await;
         assert_eq!(counts, crate::hidden_calls::HiddenCallCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_failed_window_counts_a_run_and_its_spend() {
+        let pending = ExtractArchiveError::WindowsPending {
+            windows: 2,
+            failed: 1,
+            first: "parse failure: no JSON object".into(),
+            tokens: 40,
+        };
+        let counts = hidden_calls_after(Err(pending)).await;
+        assert_eq!((counts.extraction_runs, counts.total), (1, 1));
+        assert_eq!(counts.extraction_tokens, 40);
     }
 
     #[tokio::test]
