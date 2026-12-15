@@ -337,8 +337,21 @@ fn reset_now(turn: &TurnScope<'_>, data: &mut SessionData) {
         if let Some(ended) = crate::session_store::begin_fresh(data) {
             state.session_store.queue_ended_call(ended);
         }
-    } else {
-        crate::session_store::reset_session(data, &state.root_dir, &state.config.pulse.name);
+    } else if let Some(archive) =
+        crate::session_store::reset_session(data, &state.root_dir, &state.config.pulse.name)
+    {
+        ingest_reset_archive(turn, archive);
+    }
+}
+
+/// Queue the archive a reset just wrote for ingest, ahead of anything this
+/// turn asks of the graph. Only the owner's sessions go on to extraction; a
+/// guest's or a peer's become episodes only (#148). Never waits: a full
+/// queue leaves the archive on disk, not ingested.
+fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) {
+    if let Some(graph) = turn.state.ingest_graph() {
+        let extract = turn.key.is_owner() && turn.state.config.graph.extract;
+        graph.ingest(archive, extract);
     }
 }
 
@@ -941,6 +954,7 @@ async fn record_conversation_outcome(
         tracing::warn!("Failed to record conversation outcome: {}", e);
     }
     crate::graph_feedback::bridge_feedback(
+        state.graph.as_ref(),
         &state.root_dir,
         &turn.correlation_id,
         &outcome_label,

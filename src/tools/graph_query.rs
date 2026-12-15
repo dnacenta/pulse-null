@@ -2,15 +2,19 @@
 
 use std::path::PathBuf;
 
+use recall_echo::graph::GraphMemory;
+
 use super::{Tool, ToolError, ToolResult};
+use crate::graph_service::GraphHandle;
 
 pub struct GraphQueryTool {
     pulse_root: PathBuf,
+    graph: GraphHandle,
 }
 
 impl GraphQueryTool {
-    pub fn new(pulse_root: PathBuf) -> Self {
-        Self { pulse_root }
+    pub fn new(pulse_root: PathBuf, graph: GraphHandle) -> Self {
+        Self { pulse_root, graph }
     }
 
     fn graph_dir(&self) -> PathBuf {
@@ -55,17 +59,16 @@ impl Tool for GraphQueryTool {
     fn execute(&self, input: serde_json::Value) -> ToolResult<'_> {
         let pulse_root = self.pulse_root.clone();
         let graph_dir = self.graph_dir();
-        // Capture correlation_id from task-local before crossing the
-        // spawn_blocking boundary — task-locals are bound to the current
-        // task and don't propagate to spawn_blocking worker threads. See
+        // Capture correlation_id from the task-local here: the query is
+        // served on the graph thread, where it does not propagate. See
         // utility-feedback-loop-spec.md.
         let correlation_id = crate::task_context::current();
 
         Box::pin(async move {
             let mode = input["mode"]
                 .as_str()
-                .ok_or_else(|| ToolError::ExecutionFailed("Missing 'mode' parameter".into()))?
-                .to_string();
+                .ok_or_else(|| ToolError::ExecutionFailed("Missing 'mode' parameter".into()))?;
+            let mode = GraphQueryMode::parse(mode).map_err(ToolError::ExecutionFailed)?;
 
             let query = input["query"].as_str().unwrap_or("").to_string();
             let limit = usize::try_from(input["limit"].as_u64().unwrap_or(10)).unwrap_or(10);
@@ -76,55 +79,74 @@ impl Tool for GraphQueryTool {
                 ));
             }
 
-            // SurrealDB types aren't Send, so use spawn_blocking + nested runtime
-            let result = tokio::task::spawn_blocking(move || {
-                let rt = match tokio::runtime::Runtime::new() {
-                    Ok(rt) => rt,
-                    Err(e) => return Err(format!("Failed to create runtime: {}", e)),
-                };
-                rt.block_on(async {
-                    let gm = recall_echo::graph::GraphMemory::open(&graph_dir)
-                        .await
-                        .map_err(|e| format!("Failed to open graph: {}", e))?;
-
-                    match mode.as_str() {
-                        "search" => execute_search(&gm, &query, limit).await,
-                        "entity" => execute_entity_lookup(&gm, &query).await,
-                        "relationships" => execute_relationships(&gm, &query).await,
-                        "episodes" => execute_episode_search(&gm, &query, limit).await,
-                        "stats" => execute_stats(&gm).await,
-                        "pipeline" => execute_pipeline_stats(&gm).await,
-                        other => Err(format!(
-                            "Unknown mode: '{}'. Valid: search, entity, relationships, episodes, stats, pipeline",
-                            other
-                        )),
-                    }
-                })
-            })
-            .await;
-
-            match result {
-                Ok(Ok((output, retrieved_ids))) => {
-                    // Emit retrieval manifest for the utility feedback loop.
-                    // Best-effort, no-op for non-retrieval modes (empty ids).
-                    // The write goes through `spawn_blocking` so it never
-                    // stalls the async runtime.
-                    // Shed while isolated: the retrieval manifest is a write
-                    // into archives/ — and the graph is a likely suspect.
-                    if !crate::server::isolation::is_active(&pulse_root) {
-                        crate::graph_feedback::emit_manifest(
-                            pulse_root,
-                            correlation_id,
-                            retrieved_ids,
-                        )
-                        .await;
-                    }
-                    Ok(output)
-                }
-                Ok(Err(e)) => Err(ToolError::ExecutionFailed(e)),
-                Err(e) => Err(ToolError::ExecutionFailed(format!("Task panicked: {}", e))),
+            let (output, retrieved_ids) = self
+                .graph
+                .query(mode, query, limit)
+                .await
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            // Emit retrieval manifest for the utility feedback loop.
+            // Best-effort, no-op for non-retrieval modes (empty ids).
+            // The write goes through `spawn_blocking` so it never
+            // stalls the async runtime.
+            // Shed while isolated: the retrieval manifest is a write
+            // into archives/ — and the graph is a likely suspect.
+            if !crate::server::isolation::is_active(&pulse_root) {
+                crate::graph_feedback::emit_manifest(pulse_root, correlation_id, retrieved_ids)
+                    .await;
             }
+            Ok(output)
         })
+    }
+}
+
+/// What a `graph_query` call asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphQueryMode {
+    Search,
+    Entity,
+    Relationships,
+    Episodes,
+    Stats,
+    Pipeline,
+}
+
+impl GraphQueryMode {
+    pub fn parse(mode: &str) -> Result<Self, String> {
+        match mode {
+            "search" => Ok(Self::Search),
+            "entity" => Ok(Self::Entity),
+            "relationships" => Ok(Self::Relationships),
+            "episodes" => Ok(Self::Episodes),
+            "stats" => Ok(Self::Stats),
+            "pipeline" => Ok(Self::Pipeline),
+            other => Err(format!(
+                "Unknown mode: '{}'. Valid: search, entity, relationships, episodes, stats, pipeline",
+                other
+            )),
+        }
+    }
+
+    /// Whether the mode embeds the query text, so needs the embedding model.
+    #[must_use]
+    pub fn embeds(self) -> bool {
+        matches!(self, Self::Search | Self::Episodes)
+    }
+}
+
+/// Answer `mode` from an open store. Runs on the graph service's thread.
+pub(crate) async fn run_mode(
+    gm: &GraphMemory,
+    mode: GraphQueryMode,
+    query: &str,
+    limit: usize,
+) -> Result<(String, Vec<String>), String> {
+    match mode {
+        GraphQueryMode::Search => execute_search(gm, query, limit).await,
+        GraphQueryMode::Entity => execute_entity_lookup(gm, query).await,
+        GraphQueryMode::Relationships => execute_relationships(gm, query).await,
+        GraphQueryMode::Episodes => execute_episode_search(gm, query, limit).await,
+        GraphQueryMode::Stats => execute_stats(gm).await,
+        GraphQueryMode::Pipeline => execute_pipeline_stats(gm).await,
     }
 }
 
@@ -135,8 +157,6 @@ impl Tool for GraphQueryTool {
 // fed to graph_feedback::emit_manifest for the utility feedback loop. Modes
 // that don't surface retrievable entities (stats, pipeline, relationships)
 // return an empty Vec.
-
-use recall_echo::graph::GraphMemory;
 
 async fn execute_search(
     gm: &GraphMemory,
@@ -378,4 +398,46 @@ async fn execute_pipeline_stats(gm: &GraphMemory) -> Result<(String, Vec<String>
     }
 
     Ok((output, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_in_the_schema_parses_and_only_the_semantic_ones_embed() {
+        let embedding: Vec<&str> = [
+            "search",
+            "entity",
+            "relationships",
+            "episodes",
+            "stats",
+            "pipeline",
+        ]
+        .into_iter()
+        .filter(|mode| GraphQueryMode::parse(mode).unwrap().embeds())
+        .collect();
+        assert_eq!(embedding, ["search", "episodes"]);
+        assert!(GraphQueryMode::parse("Search")
+            .unwrap_err()
+            .contains("Unknown mode"));
+    }
+
+    #[tokio::test]
+    async fn a_query_is_answered_by_the_graph_service() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory").join("graph")).unwrap();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        let tool = GraphQueryTool::new(dir.path().to_path_buf(), graph);
+
+        tool.execute(serde_json::json!({"mode": "entity", "query": "Atlas"}))
+            .await
+            .unwrap();
+        let unknown = tool.execute(serde_json::json!({"mode": "nope"})).await;
+
+        assert_eq!(fake.calls(), ["query Entity Atlas"]);
+        assert!(
+            matches!(unknown, Err(ToolError::ExecutionFailed(e)) if e.contains("Unknown mode"))
+        );
+    }
 }

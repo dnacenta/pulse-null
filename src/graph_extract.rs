@@ -11,7 +11,7 @@
 //! ```text
 //! boot catch-up (log > watermark) ─────────┐
 //!                                          ▼
-//! graph_ingest_archive ──enqueue(log)──▶ queue ──▶ one worker ──▶ recall-echo
+//! graph service ingest ──enqueue(log)──▶ queue ──▶ one worker ──▶ recall-echo
 //!                                         (≤64)     │               extract_archive
 //!                                                   ├─ isolated?        skip
 //!                                                   ├─ paused today?    skip
@@ -57,6 +57,7 @@ use recall_echo::archive_extract::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::graph_service::{GraphHandle, WeakGraphHandle};
 use crate::hidden_calls::HiddenCalls;
 
 /// Archives waiting beyond the one in flight. More than this and the newest
@@ -88,10 +89,13 @@ pub trait ExtractBackend: Send + Sync {
     fn pending(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u32>, String>> + Send + '_>>;
 }
 
-/// The real backend: recall-echo, on this pulse's memory.
+/// The real backend: recall-echo, on this pulse's memory. The pending scan
+/// goes through the pulse's graph service; extraction itself opens a store
+/// of its own, which is why it only runs on a server-mode store.
 struct RecallBackend {
     memory_dir: PathBuf,
     overrides: CliOverrides,
+    graph: WeakGraphHandle,
 }
 
 impl ExtractBackend for RecallBackend {
@@ -105,19 +109,20 @@ impl ExtractBackend for RecallBackend {
 
     fn pending(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u32>, String>> + Send + '_>> {
         Box::pin(async move {
-            let graph = recall_echo::graph::GraphMemory::open(&self.memory_dir.join("graph"))
+            self.graph
+                .unextracted_logs()
                 .await
-                .map_err(|e| format!("graph open: {e}"))?;
-            let logs = graph
-                .unextracted_log_numbers()
-                .await
-                .map_err(|e| format!("pending scan: {e}"))?;
-            Ok(logs
-                .into_iter()
-                .filter_map(|log| u32::try_from(log).ok())
-                .collect())
+                .map_err(|e| format!("pending scan: {e}"))
         })
     }
+}
+
+/// Whether `memory/.recall-echo.toml` keeps the store embedded: recall-echo
+/// opens SurrealKV for any mode but `server`.
+fn store_is_embedded(memory_dir: &Path) -> bool {
+    recall_echo::config::load(memory_dir)
+        .graph
+        .is_none_or(|graph| graph.mode != "server")
 }
 
 /// How the extraction CLI is spawned for this pulse.
@@ -357,24 +362,34 @@ pub struct GraphExtractor {
 }
 
 impl GraphExtractor {
-    /// The extractor for a pulse, or `None` when `[graph]` turns extraction
-    /// off. Must be called inside the runtime the work should run on — the
-    /// callers that enqueue sometimes run in a short-lived runtime of their
-    /// own, which would take a task spawned there down with it. Its runs are
+    /// The extractor for a pulse, attached to its graph service, or `None`
+    /// when the pulse has no graph, `[graph]` turns extraction off, or the
+    /// store is embedded. Must be called inside the runtime the work should
+    /// run on: the graph thread enqueues from outside it. Its runs are
     /// counted on the pulse's `hidden_calls`.
     pub fn for_pulse(
         config: &Config,
         root_dir: &Path,
+        graph: Option<&GraphHandle>,
         hidden_calls: &Arc<HiddenCalls>,
     ) -> Option<Self> {
+        let service = graph?;
         let graph = &config.graph;
         if !(graph.enabled && graph.auto_ingest && graph.extract) {
             return None;
         }
         let memory_dir = root_dir.join("memory");
+        if store_is_embedded(&memory_dir) {
+            tracing::info!(
+                "graph: extraction off: the store is embedded, and extraction opens a store \
+                 of its own beside the pulse's; archives are ingested as episodes only"
+            );
+            return None;
+        }
         let backend = RecallBackend {
             overrides: cli_overrides(config, root_dir, &memory_dir),
             memory_dir,
+            graph: service.downgrade(),
         };
         tracing::info!(
             "graph: extraction on — {}",
@@ -392,6 +407,7 @@ impl GraphExtractor {
             Arc::clone(hidden_calls),
         );
         extractor.start_catch_up(&crate::session::conversations_dir(root_dir));
+        service.attach_extractor(extractor.clone());
         Some(extractor)
     }
 
@@ -1472,5 +1488,58 @@ mod tests {
             assert_eq!(back.name(), name);
         }
         assert!(crate::cli_provider::adapters::by_recall_echo_provider("anthropic").is_none());
+    }
+
+    /// A pulse root whose `memory/.recall-echo.toml` sets `[graph] mode`
+    /// (`None`: no file at all).
+    fn pulse_with_store_mode(mode: Option<&str>) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let memory = tmp.path().join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        if let Some(mode) = mode {
+            std::fs::write(
+                memory.join(".recall-echo.toml"),
+                format!("[graph]\nmode = \"{mode}\"\n"),
+            )
+            .unwrap();
+        }
+        tmp
+    }
+
+    #[tokio::test]
+    async fn an_embedded_store_turns_extraction_off() {
+        let config = crate::config::test_support::minimal_config();
+        let (graph, _fake) = crate::graph_service::testing::fake_graph();
+        for mode in [None, Some("embedded")] {
+            let pulse = pulse_with_store_mode(mode);
+            assert!(store_is_embedded(&pulse.path().join("memory")), "{mode:?}");
+            let extractor =
+                GraphExtractor::for_pulse(&config, pulse.path(), Some(&graph), &Arc::default());
+            assert!(extractor.is_none(), "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_store_scans_pending_archives_through_the_graph_service() {
+        let pulse = pulse_with_store_mode(Some("server"));
+        assert!(!store_is_embedded(&pulse.path().join("memory")));
+        archives(pulse.path(), [1, 2]);
+        std::fs::write(pulse.path().join(LEDGER_FILE), r#"{"watermark":1}"#).unwrap();
+        let config = crate::config::test_support::minimal_config();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+
+        let no_graph = GraphExtractor::for_pulse(&config, pulse.path(), None, &Arc::default());
+        assert!(no_graph.is_none(), "no graph, nothing to extract into");
+        let extractor =
+            GraphExtractor::for_pulse(&config, pulse.path(), Some(&graph), &Arc::default())
+                .expect("a server-mode store extracts");
+        settle(&extractor).await;
+
+        assert_eq!(fake.calls(), ["pending"], "the catch-up asked the service");
+        assert_eq!(
+            watermark(&extractor),
+            Some(1),
+            "nothing pending, nothing queued"
+        );
     }
 }

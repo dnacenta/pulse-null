@@ -1187,6 +1187,10 @@ pub struct GraphConfig {
     /// before each archive, so a day can overrun by at most one archive.
     /// Spend is recorded in `<pulse>/graph_extraction.json`.
     pub extract_daily_token_budget: u64,
+    /// Let the graph fetch its embedding model when the local cache lacks a
+    /// file. Off, ingest and recall need the model already cached; without
+    /// it they are skipped with one warning, and nothing is downloaded.
+    pub allow_model_download: bool,
 }
 
 impl Default for GraphConfig {
@@ -1205,6 +1209,7 @@ impl Default for GraphConfig {
             context_max_tokens: 500,
             extract: true,
             extract_daily_token_budget: 2_000_000,
+            allow_model_download: false,
         }
     }
 }
@@ -1859,6 +1864,21 @@ mod outreach_config_tests {
         assert_eq!(cfg.cap_development, 0);
         assert!(!cfg.enabled);
         assert_eq!(cfg.quiet_hours_start, 23);
+    }
+}
+
+#[cfg(test)]
+mod graph_config_tests {
+    use super::*;
+
+    #[test]
+    fn model_download_is_off_unless_the_section_turns_it_on() {
+        assert!(!GraphConfig::default().allow_model_download);
+        let absent: GraphConfig = toml::from_str("extract = false\n").unwrap();
+        assert!(!absent.allow_model_download);
+        let on: GraphConfig = toml::from_str("allow_model_download = true\n").unwrap();
+        assert!(on.allow_model_download);
+        assert!(on.extract, "the other keys keep their defaults");
     }
 }
 

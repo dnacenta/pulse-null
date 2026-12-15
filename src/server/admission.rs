@@ -295,7 +295,7 @@ mod tests {
             chat_permits: pools.chat,
             voice_permits: pools.voice,
             comms: crate::comms::Slot::new(),
-            graph_extractor: None,
+            graph: None,
             ledger: Arc::new(crate::ledger::LedgerRing::new(16)),
             turns: crate::server::turns::TurnRunner::new(),
             receipts: crate::oneself::receipt::Appender::off(),

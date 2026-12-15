@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::graph_service::GraphHandle;
 use crate::hidden_calls::HiddenCalls;
 use crate::plugins::manager::PluginManager;
 use crate::tools::ToolRegistry;
@@ -46,8 +47,9 @@ pub fn create_monitors(config: &Config) -> Monitors {
     }
 }
 
-/// Register all built-in tools for the pulse.
-pub fn register_builtin_tools(root_dir: &Path, config: &Config) -> ToolRegistry {
+/// Register all built-in tools for the pulse. `graph_query` comes with a
+/// graph.
+pub fn register_builtin_tools(root_dir: &Path, graph: Option<&GraphHandle>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.register(Box::new(crate::tools::file_read::FileReadTool::new(
         root_dir.to_path_buf(),
@@ -62,18 +64,23 @@ pub fn register_builtin_tools(root_dir: &Path, config: &Config) -> ToolRegistry 
         root_dir.to_path_buf(),
     )));
     tools.register(Box::new(crate::tools::web_fetch::WebFetchTool::new()));
-    if config.graph.enabled {
+    register_graph_query(&mut tools, root_dir, graph);
+    tools
+}
+
+fn register_graph_query(tools: &mut ToolRegistry, root_dir: &Path, graph: Option<&GraphHandle>) {
+    if let Some(graph) = graph {
         tools.register(Box::new(crate::tools::graph_query::GraphQueryTool::new(
             root_dir.to_path_buf(),
+            graph.clone(),
         )));
     }
-    tools
 }
 
 /// The read-only introspection tool set for Isolation Mode (coordinator
 /// spec, Stage 2): journal/ and memory/ are readable, nothing is writable,
 /// and nothing reaches outside the pulse root. No plugin tools.
-pub fn register_readonly_tools(root_dir: &Path, config: &Config) -> ToolRegistry {
+pub fn register_readonly_tools(root_dir: &Path, graph: Option<&GraphHandle>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.register(Box::new(crate::tools::file_read::FileReadTool::new(
         root_dir.to_path_buf(),
@@ -84,11 +91,7 @@ pub fn register_readonly_tools(root_dir: &Path, config: &Config) -> ToolRegistry
     tools.register(Box::new(crate::tools::grep::GrepTool::new(
         root_dir.to_path_buf(),
     )));
-    if config.graph.enabled {
-        tools.register(Box::new(crate::tools::graph_query::GraphQueryTool::new(
-            root_dir.to_path_buf(),
-        )));
-    }
+    register_graph_query(&mut tools, root_dir, graph);
     tools
 }
 
@@ -131,13 +134,13 @@ pub(crate) async fn sweep_calls(state: &super::AppState) {
 #[must_use]
 pub fn narrowed_tools(
     root_dir: &Path,
-    config: &Config,
+    graph: Option<&GraphHandle>,
     surface: crate::tool_surface::ToolSurface,
 ) -> Option<ToolRegistry> {
     use crate::tool_surface::ToolSurface;
     match surface {
         ToolSurface::Full => None,
-        ToolSurface::Restricted => Some(register_readonly_tools(root_dir, config)),
+        ToolSurface::Restricted => Some(register_readonly_tools(root_dir, graph)),
         ToolSurface::None => Some(ToolRegistry::new()),
     }
 }
@@ -359,30 +362,15 @@ pub(crate) async fn cleanup_sessions(state: &Arc<super::AppState>, ingest: bool)
     }
 }
 
-/// Ingest expired session archives into the knowledge graph. Uses
-/// spawn_blocking + a dedicated runtime because SurrealDB types are not Send.
+/// Ingest expired session archives into the knowledge graph, one after
+/// another, waiting for room in the graph queue.
 async fn ingest_expired_archives(state: &Arc<super::AppState>, archived_paths: Vec<PathBuf>) {
-    let state_for_graph = Arc::clone(state);
-    let _ = tokio::task::spawn_blocking(move || {
-        let rt = match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt,
-            Err(e) => {
-                tracing::warn!("graph ingest: failed to create runtime: {}", e);
-                return;
-            }
-        };
-        rt.block_on(async {
-            for path in &archived_paths {
-                crate::session::graph_ingest_archive(
-                    &state_for_graph.root_dir,
-                    path,
-                    state_for_graph.graph_extractor.as_ref(),
-                )
-                .await;
-            }
-        });
-    })
-    .await;
+    let Some(graph) = &state.graph else {
+        return;
+    };
+    for path in archived_paths {
+        graph.ingest_and_wait(path, true).await;
+    }
 }
 
 #[cfg(test)]
@@ -401,7 +389,7 @@ mod tests {
         let mut config = crate::config::test_support::minimal_config();
         // No agent CLI: AWARENESS.md is inlined into the chat prompt.
         config.llm.provider = "ollama".into();
-        let tools = register_builtin_tools(root, &config);
+        let tools = register_builtin_tools(root, None);
         let plugin_manager = PluginManager::new(&config);
 
         let prompt = awareness_then_system_prompt(root, &config, &plugin_manager, &tools)

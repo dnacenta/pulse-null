@@ -510,7 +510,7 @@ async fn build_state_prepared(
         chat_permits: pools.chat,
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
-        graph_extractor: None,
+        graph: None,
         ledger: Arc::new(crate::ledger::LedgerRing::new(64)),
         turns: crate::server::turns::TurnRunner::new(),
         receipts,
@@ -8796,6 +8796,91 @@ mod turn_steps {
             .any(|t| t.ends_with("User message: second question")));
     }
 
+    /// A state over `config` whose graph is the in-memory fake.
+    async fn state_with_fake_graph(
+        dir: &std::path::Path,
+        config: Config,
+        replies: Vec<LlmResponse>,
+    ) -> (Arc<AppState>, Arc<crate::graph_service::testing::FakeGraph>) {
+        let mut state = build_state_boxed_with_config(
+            dir.to_path_buf(),
+            Box::new(MockProvider::new(replies)),
+            ToolRegistry::new(),
+            config,
+        )
+        .await;
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        Arc::get_mut(&mut state)
+            .expect("a fresh state has one owner")
+            .graph = Some(graph);
+        (state, fake)
+    }
+
+    /// Wait until every graph request queued so far has been served: the
+    /// service answers in arrival order.
+    async fn graph_settled(state: &AppState) {
+        state.graph.as_ref().unwrap().stats().await.unwrap();
+    }
+
+    /// AC4 (ingest half): the archive of a guest session that hit its cap is
+    /// queued for ingest before the next turn runs, as episodes only.
+    #[tokio::test]
+    async fn a_capped_guest_session_is_ingested_as_episodes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.sessions.guest_message_cap = 2;
+        config.graph.extract = true;
+        let replies = vec![mock_text("first reply"), mock_text("second reply")];
+        let (state, fake) = state_with_fake_graph(dir.path(), config, replies).await;
+        let app = build_app(Arc::clone(&state));
+
+        assert_eq!(post_chat(&app, "first question").await.0, StatusCode::OK);
+        assert!(fake.calls().is_empty(), "nothing archived yet");
+        assert_eq!(post_chat(&app, "second question").await.0, StatusCode::OK);
+        graph_settled(&state).await;
+
+        assert_eq!(fake.calls(), ["ingest conversation-001", "stats"]);
+        assert!(fake.extracted().is_empty(), "a guest is never extracted");
+    }
+
+    #[tokio::test]
+    async fn a_capped_owner_session_is_extracted_when_the_pulse_extracts() {
+        for extract in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config();
+            config.sessions.owner_message_cap = 2;
+            config.graph.extract = extract;
+            let replies = vec![mock_text("first reply"), mock_text("second reply")];
+            let (state, fake) = state_with_fake_graph(dir.path(), config, replies).await;
+            let app = build_app(Arc::clone(&state));
+
+            assert_eq!(post_chat_on(&app, "tui", "first").await.0, StatusCode::OK);
+            assert_eq!(post_chat_on(&app, "tui", "second").await.0, StatusCode::OK);
+            graph_settled(&state).await;
+
+            assert_eq!(fake.calls(), ["ingest conversation-001", "stats"]);
+            let expected: &[u32] = if extract { &[1] } else { &[] };
+            assert_eq!(fake.extracted(), expected, "extract = {extract}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_archive_is_not_ingested_without_auto_ingest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.sessions.guest_message_cap = 2;
+        config.graph.auto_ingest = false;
+        let replies = vec![mock_text("first reply"), mock_text("second reply")];
+        let (state, fake) = state_with_fake_graph(dir.path(), config, replies).await;
+        let app = build_app(Arc::clone(&state));
+
+        post_chat(&app, "first question").await;
+        post_chat(&app, "second question").await;
+        graph_settled(&state).await;
+
+        assert_eq!(fake.calls(), ["stats"]);
+    }
+
     /// A state with caliber-echo's outcome tracker on.
     async fn tracked_state(dir: &std::path::Path) -> Arc<AppState> {
         let provider = MockProvider::new(vec![mock_text("a reply")]);
@@ -9294,6 +9379,25 @@ mod session_cleanup_e2e {
             .get_existing_by_key("guest:stale")
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_pass_ingests_what_it_archived_through_the_graph_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = build_state_in(
+            dir.path().to_path_buf(),
+            MockProvider::new(vec![]),
+            ToolRegistry::new(),
+        )
+        .await;
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        Arc::get_mut(&mut state).unwrap().graph = Some(graph);
+        stale_session(&state).await;
+
+        crate::server::setup::cleanup_sessions(&state, true).await;
+
+        assert_eq!(fake.calls(), ["ingest conversation-001"]);
+        assert_eq!(fake.extracted(), [1]);
     }
 
     #[tokio::test]

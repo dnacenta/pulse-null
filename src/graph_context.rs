@@ -6,28 +6,26 @@
 
 use std::path::Path;
 
+use crate::graph_service::GraphHandle;
+
 const STATS_CACHE_FILE: &str = "memory/graph/stats-cache.json";
 
 /// Cache graph stats to a JSON file. Called during async boot sequence.
-pub async fn cache_graph_stats(root_dir: &Path) {
-    let graph_dir = root_dir.join("memory").join("graph");
-
-    match recall_echo::graph::GraphMemory::open(&graph_dir).await {
-        Ok(gm) => match gm.stats().await {
-            Ok(stats) => {
-                let cache = serde_json::json!({
-                    "entity_count": stats.entity_count,
-                    "relationship_count": stats.relationship_count,
-                    "episode_count": stats.episode_count,
-                });
-                let cache_path = root_dir.join(STATS_CACHE_FILE);
-                if let Err(e) = std::fs::write(&cache_path, cache.to_string()) {
-                    tracing::warn!("Failed to cache graph stats: {e}");
-                }
+pub async fn cache_graph_stats(graph: &GraphHandle, root_dir: &Path) {
+    match graph.stats().await {
+        Ok(stats) => {
+            let cache = serde_json::json!({
+                "entity_count": stats.entities,
+                "relationship_count": stats.relationships,
+                "episode_count": stats.episodes,
+            });
+            let cache_path = root_dir.join(STATS_CACHE_FILE);
+            if let Err(e) = std::fs::write(&cache_path, cache.to_string()) {
+                tracing::warn!("Failed to cache graph stats: {e}");
             }
-            Err(e) => tracing::warn!("Failed to query graph stats: {e}"),
-        },
-        Err(e) => tracing::warn!("Failed to open graph for stats cache: {e}"),
+        }
+        Err(e) if e.is_reported() => tracing::debug!("graph stats not cached: {e}"),
+        Err(e) => tracing::warn!("Failed to query graph stats: {e}"),
     }
 }
 
@@ -65,4 +63,44 @@ pub fn graph_awareness_hint(root_dir: &Path, query_tool: bool) -> Option<String>
         Available modes: search, entity, relationships, episodes, stats, pipeline\n\
         </graph-awareness>"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph_service::testing::fake_graph;
+    use crate::graph_service::OpenFailure;
+
+    fn pulse_root() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory").join("graph")).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn stats_are_cached_through_the_graph_service() {
+        let root = pulse_root();
+        let (graph, fake) = fake_graph();
+
+        cache_graph_stats(&graph, root.path()).await;
+
+        assert_eq!(fake.calls(), ["stats"]);
+        let cached: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.path().join(STATS_CACHE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cached["episode_count"], 0);
+        assert_eq!(cached["entity_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_store_leaves_no_cache() {
+        let root = pulse_root();
+        let (graph, fake) = fake_graph();
+        fake.fail_opens([OpenFailure::Locked]);
+
+        cache_graph_stats(&graph, root.path()).await;
+
+        assert!(!root.path().join(STATS_CACHE_FILE).exists());
+    }
 }
