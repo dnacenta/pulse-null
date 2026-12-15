@@ -349,6 +349,7 @@ async fn assemble_state(
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
         ledger,
+        recall: super::turn_recall(graph.as_ref()),
         graph,
         turns,
         receipts,

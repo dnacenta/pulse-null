@@ -511,6 +511,7 @@ async fn build_state_prepared(
         voice_permits: pools.voice,
         comms: crate::comms::Slot::new(),
         graph: None,
+        recall: None,
         ledger: Arc::new(crate::ledger::LedgerRing::new(64)),
         turns: crate::server::turns::TurnRunner::new(),
         receipts,
@@ -10619,5 +10620,485 @@ fi"#;
         let (status, body) = post_chat_on(&app, "tui", "again").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(hidden_calls_of(&body), HiddenCallCounts::default());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recall injection (PN-183): the recalled-memory block on /chat
+// ---------------------------------------------------------------------------
+
+mod recall_e2e {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::graph_service::testing::{fake_graph, FakeRecall};
+    use crate::graph_service::{GraphServiceError, RecallSource, Recalled, TurnRecall};
+    use crate::hidden_calls::HiddenCallCounts;
+    use crate::recall_block::{RECALL_FOOTER, RECALL_HEADER};
+    use crate::session_key::SessionKey;
+    use pulse_system_types::llm::MessageContent;
+
+    const QUESTION: &str = "what did we decide about the parrot?";
+
+    /// The message texts of every provider call, in order.
+    type Sent = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// Answers every call with one line, keeping the texts it was sent.
+    struct Recorder(Sent);
+
+    impl crate::streaming::StreamingProvider for Recorder {}
+
+    impl LmProvider for Recorder {
+        fn invoke(
+            &self,
+            _system_prompt: &str,
+            messages: &[Message],
+            _max_tokens: u32,
+            _tools: Option<&[serde_json::Value]>,
+        ) -> LlmResult<'_> {
+            let texts = messages
+                .iter()
+                .map(|m| match &m.content {
+                    MessageContent::Text(text) => text.clone(),
+                    MessageContent::Blocks(_) => String::new(),
+                })
+                .collect();
+            self.0.lock().unwrap().push(texts);
+            Box::pin(async { Ok(mock_text("a reply")) })
+        }
+
+        fn name(&self) -> &str {
+            "recorder"
+        }
+    }
+
+    fn episode(score: f64, log_number: i64, id: &str, text: &str) -> Recalled {
+        Recalled {
+            score,
+            log_number: Some(log_number),
+            id: id.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    fn episodes() -> Vec<Recalled> {
+        vec![
+            episode(0.9, 12, "episode:a", "We chose the blue parrot."),
+            episode(0.4, 3, "episode:b", "Talked about\nthe ninja."),
+            episode(0.9, 5, "episode:c", "Earlier gist."),
+        ]
+    }
+
+    /// The user message the provider gets for [`QUESTION`] with
+    /// [`episodes`] recalled: the block, best first, before the message.
+    fn recalled_question() -> String {
+        format!(
+            "\n{RECALL_HEADER}\n\
+             - (conversation-005) Earlier gist.\n\
+             - (conversation-012) We chose the blue parrot.\n\
+             - (conversation-003) Talked about the ninja.\n\
+             {RECALL_FOOTER}\nUser message: {QUESTION}"
+        )
+    }
+
+    fn plain_question() -> String {
+        format!("\nUser message: {QUESTION}")
+    }
+
+    fn injecting() -> Config {
+        let mut config = test_config();
+        config.graph.context_injection = true;
+        config
+    }
+
+    /// A state whose turns recall from `source` within `deadline`.
+    async fn recalling_state(
+        dir: &std::path::Path,
+        config: Config,
+        source: Arc<dyn RecallSource>,
+        deadline: Duration,
+    ) -> (Arc<AppState>, Sent) {
+        let sent = Sent::default();
+        let mut state = build_state_boxed_with_config(
+            dir.to_path_buf(),
+            Box::new(Recorder(Arc::clone(&sent))),
+            ToolRegistry::new(),
+            config,
+        )
+        .await;
+        Arc::get_mut(&mut state)
+            .expect("a fresh state has one owner")
+            .recall = Some(TurnRecall::with_deadline(source, deadline));
+        (state, sent)
+    }
+
+    /// The last message of every call: the turn's user message.
+    fn user_turns(sent: &Sent) -> Vec<String> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.last().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    async fn owner_texts(state: &AppState) -> Vec<String> {
+        let key = SessionKey::owner();
+        let session = state
+            .session_store
+            .get_existing_by_key(key.as_str())
+            .await
+            .expect("the owner's session");
+        let session = session.read().await;
+        session
+            .data
+            .messages
+            .iter()
+            .chain(&session.data.quarantine)
+            .map(|m| match &m.content {
+                MessageContent::Text(text) => text.clone(),
+                MessageContent::Blocks(blocks) => format!("{blocks:?}"),
+            })
+            .collect()
+    }
+
+    /// `turn`'s output and the WARN lines it logged. Every test that makes
+    /// recall miss watches its WARNs: a log line first reached on a thread
+    /// with no subscriber can be cached as off for every thread, and with
+    /// it the WARN another test counts.
+    async fn with_warnings<T>(turn: impl std::future::Future<Output = T>) -> (T, String) {
+        use tracing::instrument::WithSubscriber as _;
+        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || LogSink(Arc::clone(&sink)))
+            .finish();
+        let output = turn.with_subscriber(subscriber).await;
+        let text = buf.lock().unwrap().clone();
+        (output, String::from_utf8(text).unwrap())
+    }
+
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Every file under `dir` whose bytes contain `needle`.
+    fn files_with(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(files_with(&path, needle));
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if String::from_utf8_lossy(&bytes).contains(needle) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// AC1: the owner's turn gets one block, best first, before the message.
+    #[tokio::test]
+    async fn the_owners_turn_gets_the_recalled_block_before_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::answering(episodes()));
+        let (state, sent) = recalling_state(
+            dir.path(),
+            injecting(),
+            source.clone(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(source.queries(), [QUESTION]);
+        assert_eq!(user_turns(&sent), [recalled_question()]);
+        assert_eq!(hidden_calls_of(&body), HiddenCallCounts::default());
+    }
+
+    /// The streaming endpoint sends the same user message.
+    #[tokio::test]
+    async fn a_streamed_turn_gets_the_block_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::answering(episodes()));
+        let (state, sent) =
+            recalling_state(dir.path(), injecting(), source, Duration::from_secs(2)).await;
+        let app = build_app(Arc::clone(&state));
+
+        let response = post_chat_stream_on(&app, "tui", QUESTION).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("event: done"));
+
+        assert_eq!(user_turns(&sent), [recalled_question()]);
+    }
+
+    /// AC2 + AC11: the same message twice gets the same block, byte for
+    /// byte; the earlier turn goes back to the provider without its block,
+    /// and the session, the WAL and the archives never hold one.
+    #[tokio::test]
+    async fn the_block_is_the_same_each_time_and_never_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = injecting();
+        config.sessions.owner_message_cap = 4;
+        let source = Arc::new(FakeRecall::answering(episodes()));
+        let (state, sent) =
+            recalling_state(dir.path(), config, source, Duration::from_secs(2)).await;
+        let app = build_app(Arc::clone(&state));
+
+        for _ in 0..3 {
+            let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        assert_eq!(user_turns(&sent), vec![recalled_question(); 3]);
+        let second = sent.lock().unwrap()[1].clone();
+        assert_eq!(second.len(), 3, "{second:?}");
+        assert_eq!(second[0], plain_question(), "the first turn, as kept");
+        let texts = owner_texts(&state).await;
+        assert!(texts.contains(&plain_question()), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("[Recalled memory")),
+            "{texts:?}"
+        );
+
+        assert!(
+            state
+                .persist_coordinator
+                .flush(Duration::from_secs(5))
+                .await
+        );
+        assert!(
+            !files_with(dir.path(), QUESTION).is_empty(),
+            "the turns reached disk"
+        );
+        assert_eq!(
+            files_with(dir.path(), "[Recalled memory"),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert_eq!(
+            files_with(dir.path(), RECALL_FOOTER),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+
+    /// AC3: a guest's turn recalls only with `context_injection_guests`.
+    #[tokio::test]
+    async fn a_guest_gets_the_block_only_when_guests_are_let_in() {
+        for guests in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = injecting();
+            config.graph.context_injection_guests = guests;
+            let source = Arc::new(FakeRecall::answering(episodes()));
+            let (state, sent) =
+                recalling_state(dir.path(), config, source.clone(), Duration::from_secs(2)).await;
+            let app = build_app(Arc::clone(&state));
+
+            let (status, body) = post_chat(&app, QUESTION).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let expected = if guests {
+                recalled_question()
+            } else {
+                plain_question()
+            };
+            assert_eq!(user_turns(&sent), [expected], "guests = {guests}");
+            assert_eq!(source.queries().len(), usize::from(guests));
+        }
+    }
+
+    /// Recall is off by default, and while the graph is off.
+    #[tokio::test]
+    async fn no_block_while_injection_or_the_graph_is_off() {
+        let mut graph_off = injecting();
+        graph_off.graph.enabled = false;
+        for config in [test_config(), graph_off] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = Arc::new(FakeRecall::answering(episodes()));
+            let (state, sent) =
+                recalling_state(dir.path(), config, source.clone(), Duration::from_secs(2)).await;
+            let app = build_app(Arc::clone(&state));
+
+            let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(user_turns(&sent), [plain_question()]);
+            assert!(source.queries().is_empty());
+        }
+    }
+
+    /// AC9: an isolated turn neither recalls nor gets a block.
+    #[tokio::test]
+    async fn an_isolated_turn_gets_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::answering(episodes()));
+        let (state, sent) = recalling_state(
+            dir.path(),
+            injecting(),
+            source.clone(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+        crate::server::isolation::enter(dir.path(), "test", None).unwrap();
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(user_turns(&sent), [plain_question()]);
+        assert!(source.queries().is_empty());
+    }
+
+    /// AC9: a voice call gets no block, even with guests let in.
+    #[tokio::test]
+    async fn a_voice_call_gets_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_voice_credential();
+        config.security.secret = Some("owner-secret".to_string());
+        config.graph.context_injection = true;
+        config.graph.context_injection_guests = true;
+        let source = Arc::new(FakeRecall::answering(episodes()));
+        let (state, sent) =
+            recalling_state(dir.path(), config, source.clone(), Duration::from_secs(2)).await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_secret(
+            &app,
+            "voice",
+            Some("pv-CA1"),
+            QUESTION,
+            Some(VOICE_CREDENTIAL),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(user_turns(&sent), [plain_question()]);
+        assert!(source.queries().is_empty());
+    }
+
+    /// AC9: an empty graph adds nothing.
+    #[tokio::test]
+    async fn nothing_recalled_adds_no_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::answering(Vec::new()));
+        let (state, sent) = recalling_state(
+            dir.path(),
+            injecting(),
+            source.clone(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+
+        let (status, body) = post_chat_on(&app, "tui", QUESTION).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(source.queries(), [QUESTION]);
+        assert_eq!(user_turns(&sent), [plain_question()]);
+    }
+
+    /// AC14: a graph slower than the deadline costs the turn its block,
+    /// never more than the deadline. The production deadline, on purpose.
+    #[tokio::test]
+    async fn a_recall_past_the_deadline_is_dropped_and_the_turn_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::slow(Duration::from_secs(60), episodes()));
+        let (state, sent) = recalling_state(
+            dir.path(),
+            injecting(),
+            source,
+            crate::graph_service::RECALL_DEADLINE,
+        )
+        .await;
+        let app = build_app(Arc::clone(&state));
+
+        let asked = Instant::now();
+        let ((status, body), warnings) = with_warnings(post_chat_on(&app, "tui", QUESTION)).await;
+        let took = asked.elapsed();
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(took >= crate::graph_service::RECALL_DEADLINE, "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(user_turns(&sent), [plain_question()]);
+        assert_eq!(warnings.matches("[recall]").count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("did not answer within 2000 ms"),
+            "{warnings}"
+        );
+    }
+
+    /// A full graph queue costs the turn its block, without waiting.
+    #[tokio::test]
+    async fn a_full_graph_queue_is_no_block_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(FakeRecall::failing(GraphServiceError::Busy));
+        let (state, sent) =
+            recalling_state(dir.path(), injecting(), source, Duration::from_secs(2)).await;
+        let app = build_app(Arc::clone(&state));
+
+        let asked = Instant::now();
+        let ((status, body), warnings) = with_warnings(post_chat_on(&app, "tui", QUESTION)).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_eq!(user_turns(&sent), [plain_question()]);
+        assert_eq!(warnings.matches("[recall]").count(), 1, "{warnings}");
+        assert!(warnings.contains("queue is full"), "{warnings}");
+    }
+
+    /// AC7 + AC4: with nothing extracted, a turn that resets and recalls
+    /// costs no hidden call and invokes the provider once; the reset's
+    /// archive is ingested before the turn's recall.
+    #[tokio::test]
+    async fn a_lean_turn_with_a_reset_and_recall_makes_no_hidden_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = injecting();
+        config.graph.extract = false;
+        config.sessions.owner_message_cap = 2;
+        let (graph, fake) = fake_graph();
+        let (mut state, sent) = recalling_state(
+            dir.path(),
+            config,
+            Arc::new(graph.clone()),
+            crate::graph_service::RECALL_DEADLINE,
+        )
+        .await;
+        Arc::get_mut(&mut state).unwrap().graph = Some(graph);
+        let app = build_app(Arc::clone(&state));
+
+        for question in ["first question", "second question"] {
+            let (status, body) = post_chat_on(&app, "tui", question).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(hidden_calls_of(&body), HiddenCallCounts::default());
+        }
+
+        assert_eq!(sent.lock().unwrap().len(), 2, "one provider call a turn");
+        assert_eq!(
+            fake.calls(),
+            [
+                "recall first question",
+                "ingest conversation-001",
+                "recall second question"
+            ]
+        );
+        assert!(fake.extracted().is_empty());
     }
 }

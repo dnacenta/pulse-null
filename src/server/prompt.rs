@@ -259,6 +259,19 @@ pub fn compose_user_message(
     channel_context: Option<&str>,
     message: &str,
 ) -> String {
+    compose_user_message_recalling(injection_warning, channel_context, None, message)
+}
+
+/// [`compose_user_message`] with a recalled-memory block right before the
+/// message: what the provider receives on a turn that recalled something.
+/// The session keeps the composition without it.
+#[must_use]
+pub fn compose_user_message_recalling(
+    injection_warning: bool,
+    channel_context: Option<&str>,
+    recalled: Option<&str>,
+    message: &str,
+) -> String {
     let mut user_message = String::new();
     if injection_warning {
         user_message.push_str(crate::server::injection::INJECTION_WARNING);
@@ -268,6 +281,10 @@ pub fn compose_user_message(
         user_message.push_str("\n[Recent channel activity]\n");
         user_message.push_str(context);
         user_message.push_str("\n[End channel activity]\n");
+    }
+    if let Some(block) = recalled {
+        user_message.push('\n');
+        user_message.push_str(block);
     }
     user_message.push_str("\nUser message: ");
     user_message.push_str(message);

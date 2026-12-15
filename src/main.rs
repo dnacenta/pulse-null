@@ -37,6 +37,7 @@ mod prediction;
 mod process_state;
 mod provider_status;
 mod providers;
+mod recall_block;
 mod registry;
 mod scheduler;
 mod server;

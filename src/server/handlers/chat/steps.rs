@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use tokio::sync::RwLock;
 
-use pulse_system_types::llm::{LmProvider, Message, MessageContent, MessageSource, Role};
+use pulse_system_types::llm::{
+    LlmResult, LmProvider, Message, MessageContent, MessageSource, Role,
+};
 
 use super::{ChatRequest, ChatResponse, TurnGuard, TurnResult, MAX_FALLBACKS_PER_SESSION};
 use crate::context::CompactionResult;
@@ -17,9 +19,11 @@ use crate::errors::ProviderError;
 use crate::hidden_calls::HiddenCallCounts;
 use crate::intake_audit::AuditStage;
 use crate::interaction::InteractionRecord;
+use crate::recall_block::{render_recall_block, RecallBlock};
 use crate::server::{injection, isolation, AppState};
 use crate::session_key::SessionKey;
 use crate::session_store::{HealthCounters, Session, SessionData, SessionStore, WalState};
+use crate::streaming::{StreamResult, StreamingProvider};
 use crate::tool_loop::ToolLoopResult;
 use crate::wal::{WalLane, WalMeta, WalWriter};
 
@@ -140,20 +144,47 @@ pub(super) fn isolation_command_reply(
 
 /// The user message as the model sees it: an injection warning for a
 /// suspicious guest, the channel's recent activity, then the message itself.
-pub(super) async fn compose_user_message(turn: &TurnScope<'_>) -> String {
+pub(super) struct UserMessage<'a> {
+    injection_warning: bool,
+    activity: Option<String>,
+    message: &'a str,
+}
+
+impl UserMessage<'_> {
+    /// The message as the session keeps it.
+    pub(super) fn plain(&self) -> String {
+        self.composed(None)
+    }
+
+    /// The message with `block` right before it: what the provider gets on
+    /// this turn only.
+    pub(super) fn recalling(&self, block: &RecallBlock) -> String {
+        self.composed(Some(&block.text))
+    }
+
+    fn composed(&self, recalled: Option<&str>) -> String {
+        // One composition for every turn: the probe runner (PN-144) asks its
+        // questions through the same function.
+        crate::server::prompt::compose_user_message_recalling(
+            self.injection_warning,
+            self.activity.as_deref(),
+            recalled,
+            self.message,
+        )
+    }
+}
+
+pub(super) async fn compose_user_message<'a>(turn: &TurnScope<'a>) -> UserMessage<'a> {
     let injection_warning = flags_injection(
         turn.key,
         turn.state.config.security.injection_detection,
         &turn.req.message,
     );
-    let activity = channel_activity(turn).await;
-    // One composition for every turn: the probe runner (PN-144) asks its
-    // questions through the same function.
-    crate::server::prompt::compose_user_message(
+    UserMessage {
         injection_warning,
-        activity.as_deref(),
-        &turn.req.message,
-    )
+        activity: channel_activity(turn).await,
+        message: &turn.req.message,
+    }
 }
 
 /// Injection detection: only for guests.
@@ -361,6 +392,38 @@ fn ingest_reset_archive(turn: &TurnScope<'_>, archive: PathBuf) {
     }
 }
 
+// ---- recalled memory -------------------------------------------------------
+
+/// Episodes one turn recalls at most.
+const RECALL_LIMIT: usize = 8;
+
+/// Whether this turn recalls: `[graph]` on with `context_injection`, the
+/// turn neither isolated nor a voice call, and the owner's unless
+/// `context_injection_guests` lets guests and peers in too.
+fn recalls(turn: &TurnScope<'_>) -> bool {
+    let graph = &turn.state.config.graph;
+    graph.enabled
+        && graph.context_injection
+        && !turn.isolated
+        && !turn.is_call
+        && (turn.key.is_owner() || graph.context_injection_guests)
+}
+
+/// The recalled-memory block for this turn, or `None`: recall is off for
+/// it, found nothing, or did not answer within its deadline. Runs after a
+/// reset, so the archive that reset queued is ingested first when the graph
+/// gets to it in time. Makes no model call.
+pub(super) async fn recall_block(turn: &TurnScope<'_>) -> Option<RecallBlock> {
+    let recall = turn.state.recall.as_ref().filter(|_| recalls(turn))?;
+    let found = recall
+        .episodes(turn.req.message.clone(), RECALL_LIMIT)
+        .await;
+    let block = render_recall_block(&found, turn.state.config.graph.context_max_tokens);
+    let (items, tokens) = block.as_ref().map_or((0, 0), |b| (b.items, b.tokens()));
+    tracing::info!("[recall] items={items} tokens≈{tokens}");
+    block
+}
+
 /// Push the user message onto the in-memory trunk so compaction and the
 /// provider call see it, but DEFER every commit (WAL entry, counters) until
 /// the turn actually succeeds. A failed or refused turn is rolled back to
@@ -556,6 +619,80 @@ pub(super) async fn turn_system_prompt(turn: &TurnScope<'_>) -> String {
     let base = turn.state.system_prompt.read().await;
     let identity = super::build_identity_system_prompt(&base, turn.key, turn.sender_label);
     super::apply_channel_style(identity, &turn.req.channel)
+}
+
+/// The pulse's provider, sending the turn's user message with the
+/// recalled-memory block in place of the message the session keeps. Every
+/// round of the turn's tool loop sends the same; the trunk never holds it.
+/// The refusal fallback runs on the trunk as kept.
+pub(super) struct Recalling<'a> {
+    inner: &'a dyn StreamingProvider,
+    /// The turn's user message in the trunk.
+    at: usize,
+    /// What the provider gets in its place.
+    text: String,
+}
+
+impl<'a> Recalling<'a> {
+    /// `inner` sending `text` for the trunk's last message, which must be
+    /// the turn's user message, kept as `plain`; `None` when it is not.
+    pub(super) fn last_user(
+        inner: &'a dyn StreamingProvider,
+        trunk: &[Message],
+        plain: &str,
+        text: String,
+    ) -> Option<Self> {
+        let at = trunk.len().checked_sub(1)?;
+        let is_turn = matches!(trunk[at].role, Role::User)
+            && matches!(&trunk[at].content, MessageContent::Text(kept) if kept == plain);
+        is_turn.then_some(Self { inner, at, text })
+    }
+
+    fn sent(&self, messages: &[Message]) -> Vec<Message> {
+        let mut sent = messages.to_vec();
+        if let Some(user) = sent.get_mut(self.at) {
+            user.content = MessageContent::Text(self.text.clone());
+        }
+        sent
+    }
+}
+
+impl LmProvider for Recalling<'_> {
+    fn invoke(
+        &self,
+        system_prompt: &str,
+        messages: &[Message],
+        max_tokens: u32,
+        tools: Option<&[serde_json::Value]>,
+    ) -> LlmResult<'_> {
+        self.inner
+            .invoke(system_prompt, &self.sent(messages), max_tokens, tools)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn supports_tools(&self) -> bool {
+        self.inner.supports_tools()
+    }
+}
+
+impl StreamingProvider for Recalling<'_> {
+    fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+
+    fn invoke_streaming(
+        &self,
+        system_prompt: &str,
+        messages: &[Message],
+        max_tokens: u32,
+        tools: Option<&[serde_json::Value]>,
+    ) -> StreamResult<'_> {
+        self.inner
+            .invoke_streaming(system_prompt, &self.sent(messages), max_tokens, tools)
+    }
 }
 
 /// SEC-002: the session has spent its refusal-fallback invocations.

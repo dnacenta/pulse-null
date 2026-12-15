@@ -154,6 +154,7 @@ async fn assemble_pulse_state(
         ledger: Arc::new(crate::ledger::LedgerRing::new(
             crate::ledger::DEFAULT_RING_CAPACITY,
         )),
+        recall: super::turn_recall(graph.as_ref()),
         graph,
         turns,
         receipts,

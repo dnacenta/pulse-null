@@ -393,11 +393,29 @@ async fn run_resolved_turn(
     steps::track_isolation_window(&mut session.data, turn.isolated);
     let before = steps::PreTurnMarks::of(&session.data);
     steps::maybe_reset_session(&turn, &mut session.data);
+    // After the reset, so the archive it queued is ahead in the graph's
+    // queue; at most the recall deadline.
+    let recalled = steps::recall_block(&turn).await;
 
-    let user_content = MessageContent::Text(user_message);
+    let plain = user_message.plain();
+    let user_content = MessageContent::Text(plain.clone());
     steps::push_user_turn(&mut session, &turn, &user_content);
     steps::compact_context(&turn, &mut session.data).await;
     session.rearm_at_last_user();
+    // The block reaches the provider in this turn's user message only; the
+    // trunk, and so the WAL, the archive and compaction, keep `plain`.
+    let recalling = recalled.and_then(|block| {
+        steps::Recalling::last_user(
+            state.provider.as_ref(),
+            &session.data.messages,
+            &plain,
+            user_message.recalling(&block),
+        )
+    });
+    let provider: &dyn StreamingProvider = match &recalling {
+        Some(recalling) => recalling,
+        None => state.provider.as_ref(),
+    };
 
     let system_prompt = steps::turn_system_prompt(&turn).await;
     // Phase 6: track the system prompt's token count on the session (the
@@ -440,7 +458,7 @@ async fn run_resolved_turn(
     count_plugin_turn(&state.hidden_calls, admitted.identity());
     let outcome = invoke_turn_with_refusal_fallback(
         &mut session.data,
-        state.provider.as_ref(),
+        provider,
         build_fallback,
         active_tools,
         &system_prompt,
@@ -1362,6 +1380,30 @@ mod tests {
         let message = full.find("User message: hi").unwrap();
         assert!(channel < message);
         assert!(full.contains("dee: earlier\n[End channel activity]"));
+    }
+
+    /// The recalled block sits after the channel activity, right before the
+    /// message, and survives the agent CLI's metadata stripping.
+    #[test]
+    fn a_recalled_block_sits_before_the_message_and_reaches_an_agent_cli() {
+        use crate::recall_block::{RECALL_FOOTER, RECALL_HEADER};
+        use crate::server::prompt::compose_user_message_recalling;
+        let block = format!("{RECALL_HEADER}\n- (conversation-001) the gist\n{RECALL_FOOTER}");
+        let full = compose_user_message_recalling(true, Some("dee: earlier"), Some(&block), "hi");
+        let channel = full.find("[End channel activity]").unwrap();
+        let recalled = full.find(RECALL_HEADER).unwrap();
+        assert!(channel < recalled);
+        assert!(full.ends_with(&format!("\n{block}\nUser message: hi")));
+
+        let sent = crate::cli_provider::serialize_messages(&[Message {
+            role: Role::User,
+            content: MessageContent::Text(full),
+            source: None,
+        }]);
+        assert_eq!(
+            sent,
+            format!("[User]: {block}\nUser message: hi\n\n[Assistant]:")
+        );
     }
 
     #[test]
