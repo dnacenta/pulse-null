@@ -293,6 +293,10 @@ enum Call {
     UnextractedLogs {
         reply: Reply<Vec<u32>>,
     },
+    NeverExtract {
+        log_number: u32,
+        reply: Reply<()>,
+    },
 }
 
 impl Request {
@@ -316,6 +320,7 @@ impl Call {
             Self::SyncPipeline { .. } => "pipeline sync",
             Self::SyncVigil { .. } => "vigil sync",
             Self::UnextractedLogs { .. } => "pending scan",
+            Self::NeverExtract { .. } => "never-extract mark",
         }
     }
 }
@@ -607,6 +612,20 @@ impl WeakGraphHandle {
         })
         .await
     }
+
+    /// Mark archive `log_number` as never to extract, so no pending scan
+    /// lists it again.
+    pub async fn never_extract(&self, log_number: u32) -> Result<(), GraphServiceError> {
+        let Some(requests) = self.requests.upgrade() else {
+            self.health.stopped("never-extract mark not made");
+            return Err(GraphServiceError::Stopped);
+        };
+        ask(&requests, &self.health, |reply| Call::NeverExtract {
+            log_number,
+            reply,
+        })
+        .await
+    }
 }
 
 /// Send the call built around a fresh reply channel; wait for the answer.
@@ -827,11 +846,13 @@ impl ArchiveText {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct IngestCounts {
     episodes: u32,
     entities: u32,
     relationships: u32,
+    /// The first of the chunk errors the store reported, if any.
+    first_error: Option<String>,
 }
 
 /// How long operations may run.
@@ -999,6 +1020,14 @@ impl<O: Opener> Service<O> {
                     .await;
                 let _ = reply.send(result);
             }
+            Call::NeverExtract { log_number, reply } => {
+                let result = self
+                    .run_op(false, long, |store| {
+                        Box::pin(store.close_extraction(log_number))
+                    })
+                    .await;
+                let _ = reply.send(result);
+            }
         }
     }
 
@@ -1105,22 +1134,15 @@ impl<O: Opener> Service<O> {
         let result = self
             .run_op(true, long, |store| Box::pin(store.write_episodes(archive)))
             .await;
-        match result {
-            Ok(counts) => {
-                tracing::info!(
-                    "graph: ingested archive {} — {} episodes, {} entities, {} relationships",
-                    label.name,
-                    counts.episodes,
-                    counts.entities,
-                    counts.relationships,
-                );
-                self.settle_extraction(&label, extraction).await;
-            }
-            Err(e) if e.is_reported() => tracing::debug!("graph: {} not ingested: {e}", label.name),
-            Err(e) => tracing::warn!("graph: ingestion failed for {}: {e}", label.name),
+        // Never is settled even when the write failed or ran out of time:
+        // some of the archive's episodes may be in the store already.
+        if report_ingest(&label, result) || extraction == Extraction::Never {
+            self.settle_extraction(&label, extraction).await;
         }
     }
 
+    /// Hand the archive to the extractor (`Now`), leave it pending (`Later`),
+    /// or close it to extraction (`Never`).
     async fn settle_extraction(&mut self, label: &ArchiveLabel, extraction: Extraction) {
         let Some(log_number) = label.log_number else {
             return;
@@ -1172,6 +1194,40 @@ impl<O: Opener> Service<O> {
     }
 }
 
+/// Log how an ingest went; true when it wrote the archive's episodes. An
+/// archive that wrote none because its chunks failed is a failure, not an
+/// ingest of nothing.
+fn report_ingest(label: &ArchiveLabel, result: Result<IngestCounts, GraphServiceError>) -> bool {
+    let name = &label.name;
+    match result {
+        Ok(IngestCounts {
+            episodes: 0,
+            first_error: Some(error),
+            ..
+        }) => {
+            tracing::warn!("graph: ingestion of {name} wrote no episodes: {error}");
+            false
+        }
+        Ok(counts) => {
+            tracing::info!(
+                "graph: ingested archive {name} — {} episodes, {} entities, {} relationships",
+                counts.episodes,
+                counts.entities,
+                counts.relationships,
+            );
+            true
+        }
+        Err(e) if e.is_reported() => {
+            tracing::debug!("graph: {name} not ingested: {e}");
+            false
+        }
+        Err(e) => {
+            tracing::warn!("graph: ingestion failed for {name}: {e}");
+            false
+        }
+    }
+}
+
 // ── The real store ──────────────────────────────────────────────────────
 
 /// The pulse's store, opened by recall-echo in the mode [`store_mode`]
@@ -1217,6 +1273,7 @@ impl Store for GraphMemory {
             episodes: report.episodes_created,
             entities: report.entities_created,
             relationships: report.relationships_created,
+            first_error: report.errors.into_iter().next(),
         })
     }
 
@@ -1324,6 +1381,10 @@ pub(crate) mod testing {
         open_failures: Mutex<VecDeque<StoreFailure>>,
         /// The next stats request panics.
         panic_next_stats: AtomicBool,
+        /// The next ingest writes its episodes, then never finishes.
+        stall_next_ingest: AtomicBool,
+        /// Every chunk of the next ingest fails: no episodes, one error.
+        fail_next_chunks: AtomicBool,
         /// While set, a stats request waits for [`Self::release`].
         hold_stats: AtomicBool,
         stats_started: Notify,
@@ -1352,6 +1413,14 @@ pub(crate) mod testing {
 
         pub(crate) fn panic_on_next_stats(&self) {
             self.panic_next_stats.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn stall_next_ingest(&self) {
+            self.stall_next_ingest.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn fail_next_chunks(&self) {
+            self.fail_next_chunks.store(true, Ordering::SeqCst);
         }
 
         pub(crate) fn hold_stats(&self) {
@@ -1397,8 +1466,17 @@ pub(crate) mod testing {
             archive: ArchiveText,
         ) -> Result<IngestCounts, GraphServiceError> {
             self.0.record(format!("ingest {}", archive.label.name));
+            if self.0.fail_next_chunks.swap(false, Ordering::SeqCst) {
+                return Ok(IngestCounts {
+                    first_error: Some("chunk 1: embedding failed".into()),
+                    ..IngestCounts::default()
+                });
+            }
             if let Some(log) = archive.label.log_number {
                 self.0.unextracted.lock().unwrap().insert(log);
+            }
+            if self.0.stall_next_ingest.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
             }
             Ok(IngestCounts {
                 episodes: 1,
@@ -1623,6 +1701,99 @@ mod tests {
                 "ingest conversation-004",
                 "pending",
             ]
+        );
+    }
+
+    /// An untrusted archive whose ingest ran out of time may have some of
+    /// its episodes in the store: it is still closed to extraction.
+    #[test]
+    fn a_never_ingest_that_times_out_is_still_closed_to_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive(dir.path(), 9);
+        let deadline = Duration::from_millis(100);
+        let mut pending = None;
+        let warnings = warnings_of(async {
+            let (graph, fake) = fake_graph_with(Settings {
+                deadlines: Deadlines {
+                    quick: deadline,
+                    long: deadline,
+                },
+                ..settings()
+            });
+            fake.stall_next_ingest();
+            graph.ingest_and_wait(path, Extraction::Never).await;
+
+            pending = Some(graph.downgrade().unextracted_logs().await);
+            assert_eq!(
+                fake.calls(),
+                ["ingest conversation-009", "never-extract 9", "pending"]
+            );
+            assert_eq!(fake.opens(), 2, "the mark reopened the dropped store");
+        });
+        assert_eq!(pending, Some(Ok(Vec::new())));
+        assert_eq!(
+            warnings.matches("took longer than").count(),
+            1,
+            "{warnings}"
+        );
+        assert!(!warnings.contains("was not marked"), "{warnings}");
+    }
+
+    /// recall-echo reports chunk failures and still answers Ok: an archive
+    /// that wrote no episodes is a failure, not an ingest of nothing.
+    #[test]
+    fn an_ingest_whose_chunks_all_failed_is_a_warning_not_an_ingest() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = archive(dir.path(), 4);
+        let guest = archive(dir.path(), 5);
+        let mut extracted = None;
+        let mut calls = None;
+        let warnings = warnings_of(async {
+            let (graph, fake) = fake_graph();
+            fake.fail_next_chunks();
+            graph.ingest_and_wait(owner, Extraction::Now).await;
+            fake.fail_next_chunks();
+            graph.ingest_and_wait(guest, Extraction::Never).await;
+            extracted = Some(fake.extracted());
+            calls = Some(fake.calls());
+        });
+        assert_eq!(
+            extracted,
+            Some(Vec::new()),
+            "nothing was written to extract"
+        );
+        assert_eq!(
+            calls.unwrap(),
+            [
+                "ingest conversation-004",
+                "ingest conversation-005",
+                "never-extract 5",
+            ],
+            "the untrusted archive is still closed"
+        );
+        assert_eq!(
+            warnings.matches("wrote no episodes").count(),
+            2,
+            "{warnings}"
+        );
+        assert!(warnings.contains("chunk 1: embedding failed"), "{warnings}");
+    }
+
+    #[tokio::test]
+    async fn a_weak_handle_marks_an_archive_never_to_extract() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, fake) = fake_graph();
+        graph
+            .ingest_and_wait(archive(dir.path(), 6), Extraction::Later)
+            .await;
+        let weak = graph.downgrade();
+
+        assert_eq!(weak.never_extract(6).await, Ok(()));
+
+        assert_eq!(weak.unextracted_logs().await, Ok(Vec::new()));
+        assert_eq!(
+            fake.calls(),
+            ["ingest conversation-006", "never-extract 6", "pending"]
         );
     }
 
