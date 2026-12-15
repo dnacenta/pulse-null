@@ -70,6 +70,8 @@ async fn boot(
     let graph = start_graph_service(&config, &root_dir).await;
     let (state, plugin_routes) =
         assemble_state(config, root_dir, provider, hidden_calls, graph, listen).await?;
+    // The graph service and its extractor are up: queue what never landed.
+    crate::graph_ingest::catch_up_at_boot(&state);
     let (coordinator, app) = start_services(&state, plugin_routes).await?;
     let (listener, addr) = bind_listener(&state.config).await?;
     // Write PID file so `pulse-null down` can find us

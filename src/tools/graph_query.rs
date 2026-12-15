@@ -475,4 +475,23 @@ mod tests {
         fake.release();
         held.await.unwrap().unwrap();
     }
+
+    #[tokio::test]
+    async fn a_locked_store_is_explained_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory").join("graph")).unwrap();
+        let (graph, fake) = crate::graph_service::testing::fake_graph();
+        fake.fail_opens([crate::graph_service::StoreFailure::Locked]);
+        let tool = GraphQueryTool::new(dir.path().to_path_buf(), graph);
+
+        let answer = tool.execute(serde_json::json!({"mode": "stats"})).await;
+
+        match answer {
+            Err(ToolError::ExecutionFailed(told)) => {
+                assert!(told.contains("recall-echo's CLI, MCP and hooks"), "{told}");
+                assert!(told.contains("memory/.recall-echo.toml"), "{told}");
+            }
+            other => panic!("expected the lock explained, got {other:?}"),
+        }
+    }
 }

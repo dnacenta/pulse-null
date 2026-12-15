@@ -207,7 +207,7 @@ fn archive_file(memory_dir: &Path, log_number: u32) -> Option<PathBuf> {
 /// before the key (the channel) are written as given, so a line can be
 /// forged ahead of the real one, but the real one is always there. Any line
 /// that does not name the owner, or cannot be read, refuses the archive.
-fn non_owner_key(archive_text: &str) -> Option<String> {
+pub(crate) fn non_owner_key(archive_text: &str) -> Option<String> {
     archive_text
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("session_key:"))

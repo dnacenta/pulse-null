@@ -43,6 +43,8 @@ pub async fn boot_pulse(
     let graph = crate::graph_service::GraphHandle::for_pulse(&config, &root_dir);
     let (state, plugin_routes) =
         assemble_pulse_state(config, root_dir, provider, hidden_calls, graph, listen).await?;
+    // The graph service and its extractor are up: queue what never landed.
+    crate::graph_ingest::catch_up_at_boot(&state);
 
     // Scheduler — gated on control-plane leadership (fail-open: the pulse's
     // interactive surfaces never wait on the coordinator).

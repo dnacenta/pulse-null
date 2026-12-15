@@ -337,9 +337,12 @@ fn reset_now(turn: &TurnScope<'_>, data: &mut SessionData) {
         if let Some(ended) = crate::session_store::begin_fresh(data) {
             state.session_store.queue_ended_call(ended);
         }
-    } else if let Some(archive) =
-        crate::session_store::reset_session(data, &state.root_dir, &state.config.pulse.name)
-    {
+    } else if let Some(archive) = crate::session_store::reset_session(
+        data,
+        &state.root_dir,
+        &state.config.pulse.name,
+        crate::session_store::RESET_AT_LIMIT,
+    ) {
         ingest_reset_archive(turn, archive);
     }
 }

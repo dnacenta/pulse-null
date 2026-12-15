@@ -36,6 +36,14 @@
 //! - **Quiet when broken.** A store that will not open is logged once per
 //!   kind of failure and tried again at most once a minute; in between,
 //!   requests fail at once.
+//! - **The embedded store is the pulse's.** Once opened it is held while
+//!   the pulse runs, so recall-echo's CLI, MCP and hooks cannot open the
+//!   same store. When one of them holds it first, one WARN names the store
+//!   and points to `[graph] mode = "server"`, and every caller is told the
+//!   same.
+//! - **Complete ingests are recorded** in the pulse's ingest ledger, which
+//!   the boot catch-up reads ([`crate::graph_ingest`]): all chunks written,
+//!   and for an untrusted archive its never-extract mark made.
 //! - **The pulse's own mode.** A pulse whose `pulse-null.toml` says
 //!   `[graph] mode = "server"` never gets an embedded store: a
 //!   `.recall-echo.toml` that is missing, unreadable or not in server mode
@@ -66,6 +74,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Config;
 use crate::graph_extract::GraphExtractor;
+use crate::graph_ingest::IngestLedger;
 use crate::tools::graph_query::GraphQueryMode;
 
 /// Requests waiting beyond the one being served.
@@ -111,6 +120,26 @@ impl StoreFailure {
     }
 }
 
+/// What a caller is told when the embedded store is held by another
+/// process. A statement of the situation, not an instruction: callers
+/// include the pulse's own model.
+const LOCKED_STORE: &str = "the embedded graph store (memory/graph/surreal) is locked by \
+     another process, or briefly by a schema migration. The pulse holds its embedded store while \
+     it runs, so recall-echo's CLI, MCP and hooks cannot open the same store then. The store \
+     mode is [graph] mode in memory/.recall-echo.toml, matching pulse-null.toml; with \
+     mode = \"server\" they share the graph";
+
+impl StoreFailure {
+    /// What a graph caller is told when the store is unavailable for this
+    /// reason.
+    fn explain(&self) -> String {
+        match self {
+            Self::Locked => LOCKED_STORE.to_string(),
+            kind => format!("the graph store is unavailable ({kind})"),
+        }
+    }
+}
+
 impl fmt::Display for StoreFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -129,7 +158,7 @@ impl fmt::Display for StoreFailure {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GraphServiceError {
     /// The store did not open. The service logs it, once per kind.
-    #[error("the graph store is unavailable ({0})")]
+    #[error("{}", .0.explain())]
     Unavailable(StoreFailure),
     /// The request embeds text and the model is not cached. The service
     /// logs it, once.
@@ -389,6 +418,7 @@ pub struct GraphHandle {
     requests: mpsc::Sender<Request>,
     extraction: ExtractionQueue,
     health: Arc<Health>,
+    ledger: Option<Arc<IngestLedger>>,
 }
 
 /// A handle that does not keep the service alive, for the extractor: the
@@ -403,35 +433,62 @@ pub struct WeakGraphHandle {
 impl GraphHandle {
     /// The graph service for the pulse at `root_dir`, or `None` when
     /// `[graph] enabled` is off. Nothing is opened until the first request.
+    /// With `[graph] auto_ingest` on, the service keeps the pulse's ingest
+    /// ledger (see [`crate::graph_ingest`]).
     pub fn for_pulse(config: &Config, root_dir: &Path) -> Option<Self> {
-        config.graph.enabled.then(|| {
-            Self::spawn(
-                root_dir.join("memory").join("graph"),
-                GraphOptions::of(config),
-            )
-        })
+        if !config.graph.enabled {
+            return None;
+        }
+        let ledger = config
+            .graph
+            .auto_ingest
+            .then(|| Arc::new(IngestLedger::open(root_dir)));
+        Some(Self::spawn_with_ledger(
+            root_dir.join("memory").join("graph"),
+            GraphOptions::of(config),
+            ledger,
+        ))
     }
 
-    /// Start the service for the store at `graph_dir`.
-    pub fn spawn(graph_dir: PathBuf, options: GraphOptions) -> Self {
+    /// Start the service for the store at `graph_dir`, keeping no ingest
+    /// ledger.
+    #[cfg(test)]
+    pub(crate) fn spawn(graph_dir: PathBuf, options: GraphOptions) -> Self {
+        Self::spawn_with_ledger(graph_dir, options, None)
+    }
+
+    fn spawn_with_ledger(
+        graph_dir: PathBuf,
+        options: GraphOptions,
+        ledger: Option<Arc<IngestLedger>>,
+    ) -> Self {
         let cache_dir = model_cache_dir(&graph_dir);
         Self::start(
             RecallOpener {
-                graph_dir,
+                graph_dir: graph_dir.clone(),
                 expects_server: options.expects_server,
             },
             Settings {
                 guard: EmbedGuard::new(cache_dir, options.allow_model_download),
                 reopen_after: REOPEN_AFTER,
                 deadlines: DEADLINES,
+                store_path: graph_dir,
+                ledger,
             },
         )
+    }
+
+    /// The pulse's ingest ledger, when it keeps one.
+    #[must_use]
+    pub fn ingest_ledger(&self) -> Option<Arc<IngestLedger>> {
+        self.ledger.clone()
     }
 
     fn start<O: Opener + Send + 'static>(opener: O, settings: Settings) -> Self {
         let (requests, inbox) = mpsc::channel(QUEUE_CAPACITY);
         let extraction = ExtractionQueue::default();
         let health = Arc::new(Health::default());
+        let ledger = settings.ledger.clone();
         let service = ServiceParts {
             extraction: Arc::clone(&extraction),
             health: Arc::clone(&health),
@@ -454,6 +511,7 @@ impl GraphHandle {
             requests,
             extraction,
             health,
+            ledger,
         }
     }
 
@@ -833,7 +891,11 @@ struct ArchiveLabel {
 }
 
 impl ArchiveText {
+    /// Read a regular file only: a link, a FIFO or a device is refused.
     fn read(path: &Path) -> std::io::Result<Self> {
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
         let text = std::fs::read_to_string(path)?;
         let name = archive_name(path);
         let log_number = name
@@ -872,6 +934,11 @@ struct Settings {
     guard: EmbedGuard,
     reopen_after: Duration,
     deadlines: Deadlines,
+    /// The store's directory, for the log.
+    store_path: PathBuf,
+    /// Which session archives have been ingested; `None` when nothing is
+    /// ingested automatically.
+    ledger: Option<Arc<IngestLedger>>,
 }
 
 /// What the service shares with its handles.
@@ -893,6 +960,8 @@ struct Service<O: Opener> {
     failed_open: Option<(StoreFailure, Instant)>,
     /// Failure kinds already logged in this outage.
     logged: HashSet<StoreFailure>,
+    store_path: PathBuf,
+    ledger: Option<Arc<IngestLedger>>,
     parts: ServiceParts,
 }
 
@@ -906,6 +975,8 @@ impl<O: Opener> Service<O> {
             deadlines: settings.deadlines,
             failed_open: None,
             logged: HashSet::new(),
+            store_path: settings.store_path,
+            ledger: settings.ledger,
             parts,
         }
     }
@@ -1107,16 +1178,32 @@ impl<O: Opener> Service<O> {
 
     fn open_failed(&mut self, err: OpenError) -> GraphServiceError {
         if self.logged.insert(err.kind) {
-            tracing::warn!(
-                "graph: cannot open the store ({}): {}; graph requests fail until it opens, \
-                 next attempt in {}s at the earliest",
-                err.kind,
-                err.message,
-                self.reopen_after.as_secs()
-            );
+            self.warn_open_failure(&err);
         }
         self.failed_open = Some((err.kind, Instant::now()));
         GraphServiceError::Unavailable(err.kind)
+    }
+
+    fn warn_open_failure(&self, err: &OpenError) {
+        let retry = self.reopen_after.as_secs();
+        if err.kind == StoreFailure::Locked {
+            tracing::warn!(
+                "graph: the embedded graph store at {} is locked by another process, or briefly \
+                 by a schema migration. The pulse holds its embedded store while it runs, so \
+                 recall-echo's CLI, MCP and hooks cannot open the same store then. If they need \
+                 the graph too, set [graph] mode = \"server\" in memory/.recall-echo.toml (the \
+                 file that decides the store mode), matching pulse-null.toml. Graph requests \
+                 fail until the store opens; next attempt in {retry}s at the earliest",
+                self.store_path.join("surreal").display()
+            );
+        } else {
+            tracing::warn!(
+                "graph: cannot open the store ({}): {}; graph requests fail until it opens, \
+                 next attempt in {retry}s at the earliest",
+                err.kind,
+                err.message,
+            );
+        }
     }
 
     /// Ingest one archive as episodes, then settle its extraction. Logs its
@@ -1134,24 +1221,39 @@ impl<O: Opener> Service<O> {
         let result = self
             .run_op(true, long, |store| Box::pin(store.write_episodes(archive)))
             .await;
+        let ingested = report_ingest(&label, result);
+        let mut complete = ingested == Ingested::Fully;
         // Never is settled even when the write failed or ran out of time:
         // some of the archive's episodes may be in the store already.
-        if report_ingest(&label, result) || extraction == Extraction::Never {
-            self.settle_extraction(&label, extraction).await;
+        if ingested != Ingested::No || extraction == Extraction::Never {
+            complete &= self.settle_extraction(&label, extraction).await;
+        }
+        if complete {
+            self.record_ingested(&label);
+        }
+    }
+
+    /// Record a fully ingested (and, for `Never`, closed) archive in the
+    /// ingest ledger.
+    fn record_ingested(&self, label: &ArchiveLabel) {
+        if let (Some(ledger), Some(log_number)) = (&self.ledger, label.log_number) {
+            ledger.record(log_number);
         }
     }
 
     /// Hand the archive to the extractor (`Now`), leave it pending (`Later`),
-    /// or close it to extraction (`Never`).
-    async fn settle_extraction(&mut self, label: &ArchiveLabel, extraction: Extraction) {
+    /// or close it to extraction (`Never`). False when a `Never` archive
+    /// could not be closed.
+    async fn settle_extraction(&mut self, label: &ArchiveLabel, extraction: Extraction) -> bool {
         let Some(log_number) = label.log_number else {
-            return;
+            return true;
         };
         match extraction {
             Extraction::Now => self.queue_extraction(log_number),
             Extraction::Later => {}
-            Extraction::Never => self.close_extraction(label, log_number).await,
+            Extraction::Never => return self.close_extraction(label, log_number).await,
         }
+        true
     }
 
     fn queue_extraction(&self, log_number: u32) {
@@ -1162,20 +1264,21 @@ impl<O: Opener> Service<O> {
 
     /// Mark an untrusted archive's episodes done, so no catch-up or backfill
     /// ever extracts them.
-    async fn close_extraction(&mut self, label: &ArchiveLabel, log_number: u32) {
+    async fn close_extraction(&mut self, label: &ArchiveLabel, log_number: u32) -> bool {
         let long = self.deadlines.long;
         let marked = self
             .run_op(false, long, |store| {
                 Box::pin(store.close_extraction(log_number))
             })
             .await;
-        if let Err(e) = marked {
+        if let Err(e) = &marked {
             tracing::warn!(
-                "graph: {} was not marked as never to extract ({e}); a later catch-up may \
-                 extract it",
+                "graph: {} was not marked as never to extract ({e}); it stays pending, and the \
+                 extractor refuses it by its session key",
                 label.name
             );
         }
+        marked.is_ok()
     }
 
     async fn feedback(&mut self, feedback: Feedback) {
@@ -1194,10 +1297,22 @@ impl<O: Opener> Service<O> {
     }
 }
 
-/// Log how an ingest went; true when it wrote the archive's episodes. An
-/// archive that wrote none because its chunks failed is a failure, not an
-/// ingest of nothing.
-fn report_ingest(label: &ArchiveLabel, result: Result<IngestCounts, GraphServiceError>) -> bool {
+/// How much of an archive an ingest wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ingested {
+    No,
+    /// Some chunks failed. recall-echo writes only the missing chunks on a
+    /// retry, so the archive stays pending.
+    Partly,
+    Fully,
+}
+
+/// Log how an ingest went. An archive that wrote no episodes because its
+/// chunks failed is a failure, not an ingest of nothing.
+fn report_ingest(
+    label: &ArchiveLabel,
+    result: Result<IngestCounts, GraphServiceError>,
+) -> Ingested {
     let name = &label.name;
     match result {
         Ok(IngestCounts {
@@ -1206,7 +1321,18 @@ fn report_ingest(label: &ArchiveLabel, result: Result<IngestCounts, GraphService
             ..
         }) => {
             tracing::warn!("graph: ingestion of {name} wrote no episodes: {error}");
-            false
+            Ingested::No
+        }
+        Ok(IngestCounts {
+            episodes,
+            first_error: Some(error),
+            ..
+        }) => {
+            tracing::warn!(
+                "graph: ingested archive {name} only in part — {episodes} episodes, then: \
+                 {error}; it stays pending for a retry"
+            );
+            Ingested::Partly
         }
         Ok(counts) => {
             tracing::info!(
@@ -1215,15 +1341,15 @@ fn report_ingest(label: &ArchiveLabel, result: Result<IngestCounts, GraphService
                 counts.entities,
                 counts.relationships,
             );
-            true
+            Ingested::Fully
         }
         Err(e) if e.is_reported() => {
             tracing::debug!("graph: {name} not ingested: {e}");
-            false
+            Ingested::No
         }
         Err(e) => {
             tracing::warn!("graph: ingestion failed for {name}: {e}");
-            false
+            Ingested::No
         }
     }
 }
@@ -1385,6 +1511,10 @@ pub(crate) mod testing {
         stall_next_ingest: AtomicBool,
         /// Every chunk of the next ingest fails: no episodes, one error.
         fail_next_chunks: AtomicBool,
+        /// Some chunks of the next ingest fail: one episode, one error.
+        fail_some_next_chunks: AtomicBool,
+        /// The next never-extract mark fails.
+        fail_next_mark: AtomicBool,
         /// While set, a stats request waits for [`Self::release`].
         hold_stats: AtomicBool,
         stats_started: Notify,
@@ -1421,6 +1551,14 @@ pub(crate) mod testing {
 
         pub(crate) fn fail_next_chunks(&self) {
             self.fail_next_chunks.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn fail_some_next_chunks(&self) {
+            self.fail_some_next_chunks.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn fail_next_mark(&self) {
+            self.fail_next_mark.store(true, Ordering::SeqCst);
         }
 
         pub(crate) fn hold_stats(&self) {
@@ -1478,6 +1616,13 @@ pub(crate) mod testing {
             if self.0.stall_next_ingest.swap(false, Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            if self.0.fail_some_next_chunks.swap(false, Ordering::SeqCst) {
+                return Ok(IngestCounts {
+                    episodes: 1,
+                    first_error: Some("chunk 2: embedding failed".into()),
+                    ..IngestCounts::default()
+                });
+            }
             Ok(IngestCounts {
                 episodes: 1,
                 ..IngestCounts::default()
@@ -1485,6 +1630,9 @@ pub(crate) mod testing {
         }
 
         async fn close_extraction(&self, log_number: u32) -> Result<(), GraphServiceError> {
+            if self.0.fail_next_mark.swap(false, Ordering::SeqCst) {
+                return Err(GraphServiceError::Failed("mark refused".into()));
+            }
             self.0.record(format!("never-extract {log_number}"));
             self.0.unextracted.lock().unwrap().remove(&log_number);
             Ok(())
@@ -1550,13 +1698,18 @@ pub(crate) mod testing {
         }
     }
 
+    /// Where a fake's store is said to live.
+    pub(super) const FAKE_STORE: &str = "/srv/pulse/memory/graph";
+
     /// Settings for a fake: no model-cache check, the production backoff
-    /// and deadlines.
+    /// and deadlines, no ingest ledger.
     pub(super) fn settings() -> Settings {
         Settings {
             guard: EmbedGuard::new(PathBuf::new(), true),
             reopen_after: REOPEN_AFTER,
             deadlines: DEADLINES,
+            store_path: PathBuf::from(FAKE_STORE),
+            ledger: None,
         }
     }
 
@@ -1577,6 +1730,16 @@ pub(crate) mod testing {
         (handle, fake)
     }
 
+    /// A fake graph service that keeps `ledger`.
+    pub(crate) fn fake_graph_with_ledger(
+        ledger: Arc<IngestLedger>,
+    ) -> (GraphHandle, Arc<FakeGraph>) {
+        fake_graph_with(Settings {
+            ledger: Some(ledger),
+            ..settings()
+        })
+    }
+
     /// A handle whose graph thread died.
     pub(super) fn dead_graph() -> GraphHandle {
         let (requests, _inbox) = mpsc::channel(1);
@@ -1586,6 +1749,7 @@ pub(crate) mod testing {
             requests,
             extraction: ExtractionQueue::default(),
             health,
+            ledger: None,
         }
     }
 }
@@ -1912,8 +2076,8 @@ mod tests {
                 ..settings()
             });
             fake.fail_opens([
-                StoreFailure::Locked,
-                StoreFailure::Locked,
+                StoreFailure::Io,
+                StoreFailure::Io,
                 StoreFailure::Config,
                 StoreFailure::Config,
             ]);
@@ -1926,8 +2090,8 @@ mod tests {
         assert_eq!(
             answers,
             [
-                Err(GraphServiceError::Unavailable(StoreFailure::Locked)),
-                Err(GraphServiceError::Unavailable(StoreFailure::Locked)),
+                Err(GraphServiceError::Unavailable(StoreFailure::Io)),
+                Err(GraphServiceError::Unavailable(StoreFailure::Io)),
                 Err(GraphServiceError::Unavailable(StoreFailure::Config)),
                 Err(GraphServiceError::Unavailable(StoreFailure::Config)),
                 Ok(GraphCounts::default()),
@@ -1938,8 +2102,162 @@ mod tests {
             2,
             "{warnings}"
         );
-        assert_eq!(warnings.matches("(locked)").count(), 1, "{warnings}");
+        assert_eq!(warnings.matches("(io)").count(), 1, "{warnings}");
         assert_eq!(warnings.matches("(bad config)").count(), 1, "{warnings}");
+    }
+
+    /// The pulse owns its embedded store: when another process holds it,
+    /// one WARN names the store and says what to do, and every caller is
+    /// told the same, not a bare "locked".
+    #[test]
+    fn a_locked_store_is_explained_once_and_to_every_caller() {
+        let mut answers = Vec::new();
+        let warnings = warnings_of(async {
+            let (graph, fake) = fake_graph_with(Settings {
+                reopen_after: Duration::ZERO,
+                ..settings()
+            });
+            fake.fail_opens([StoreFailure::Locked, StoreFailure::Locked]);
+            answers.push(graph.stats().await);
+            answers.push(graph.stats().await);
+        });
+
+        for answer in &answers {
+            assert_eq!(
+                answer,
+                &Err(GraphServiceError::Unavailable(StoreFailure::Locked))
+            );
+            let told = answer.as_ref().unwrap_err().to_string();
+            assert!(told.contains("memory/graph/surreal"), "{told}");
+            assert!(told.contains("locked by another process"), "{told}");
+            assert!(told.contains("schema migration"), "{told}");
+            assert!(told.contains("recall-echo's CLI, MCP and hooks"), "{told}");
+            assert!(told.contains("memory/.recall-echo.toml"), "{told}");
+        }
+        assert_eq!(
+            warnings.matches("is locked by another process").count(),
+            1,
+            "{warnings}"
+        );
+        let store = format!("{}/surreal", testing::FAKE_STORE);
+        assert!(warnings.contains(&store), "{warnings}");
+        assert!(warnings.contains("schema migration"), "{warnings}");
+        assert!(warnings.contains("memory/.recall-echo.toml"), "{warnings}");
+        assert!(
+            warnings.contains("recall-echo's CLI, MCP and hooks"),
+            "{warnings}"
+        );
+    }
+
+    /// recall-echo writes only the missing chunks on a retry, so a partial
+    /// ingest stays pending; so does an untrusted archive whose never-extract
+    /// mark did not land.
+    #[test]
+    fn a_partial_ingest_or_an_unclosed_untrusted_archive_stays_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let archives = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(IngestLedger::open(root.path()));
+        let mut extracted = None;
+        let warnings = warnings_of(async {
+            let (graph, fake) = fake_graph_with(Settings {
+                ledger: Some(Arc::clone(&ledger)),
+                ..settings()
+            });
+            fake.fail_some_next_chunks();
+            graph
+                .ingest_and_wait(archive(archives.path(), 1), Extraction::Now)
+                .await;
+            fake.fail_next_mark();
+            graph
+                .ingest_and_wait(archive(archives.path(), 2), Extraction::Never)
+                .await;
+            graph
+                .ingest_and_wait(archive(archives.path(), 3), Extraction::Never)
+                .await;
+            extracted = Some(fake.extracted());
+        });
+
+        assert_eq!(extracted, Some(vec![1]), "what landed is still extracted");
+        let state = ledger.state();
+        assert_eq!(state.watermark, 0);
+        assert_eq!(state.above, std::collections::BTreeSet::from([3]));
+        assert!(warnings.contains("only in part"), "{warnings}");
+        assert!(warnings.contains("was not marked"), "{warnings}");
+    }
+
+    /// The ingest ledger moves only when an ingest lands: not when it is
+    /// refused, its chunks all fail, it times out, or it is dropped.
+    #[test]
+    fn the_ingest_ledger_moves_only_on_a_landed_ingest() {
+        let root = tempfile::tempdir().unwrap();
+        let archives = tempfile::tempdir().unwrap();
+        let path = |log| archive(archives.path(), log);
+        let ledger = Arc::new(IngestLedger::open(root.path()));
+        let deadline = Duration::from_millis(100);
+        warnings_of(async {
+            let (graph, fake) = fake_graph_with(Settings {
+                ledger: Some(Arc::clone(&ledger)),
+                deadlines: Deadlines {
+                    quick: deadline,
+                    long: deadline,
+                },
+                ..settings()
+            });
+            graph.ingest_and_wait(path(1), Extraction::Later).await;
+            fake.fail_next_chunks();
+            graph.ingest_and_wait(path(2), Extraction::Later).await;
+            fake.stall_next_ingest();
+            graph.ingest_and_wait(path(3), Extraction::Later).await;
+            graph.ingest_and_wait(path(4), Extraction::Later).await;
+
+            let (refusing, _) = fake_graph_with(Settings {
+                ledger: Some(Arc::clone(&ledger)),
+                guard: EmbedGuard::new(archives.path().join("no-model"), false),
+                ..settings()
+            });
+            refusing.ingest_and_wait(path(5), Extraction::Later).await;
+        });
+
+        let state = ledger.state();
+        assert_eq!(state.watermark, 1, "only log 1 landed in a row");
+        assert_eq!(
+            state.above,
+            std::collections::BTreeSet::from([4]),
+            "2 failed, 3 timed out, 5 was refused"
+        );
+    }
+
+    #[test]
+    fn a_dropped_ingest_leaves_the_ledger_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let archives = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(IngestLedger::open(root.path()));
+        let dropped = archive(archives.path(), 99);
+        let queued = archive(archives.path(), 1);
+        warnings_of(async {
+            let (graph, fake) = fake_graph_with(Settings {
+                ledger: Some(Arc::clone(&ledger)),
+                ..settings()
+            });
+            fake.hold_stats();
+            let held = tokio::spawn({
+                let graph = graph.clone();
+                async move { graph.stats().await }
+            });
+            fake.stats_started().await;
+            for _ in 0..QUEUE_CAPACITY {
+                graph.ingest(queued.clone(), Extraction::Later);
+            }
+            assert_eq!(graph.ingest(dropped, Extraction::Later), Enqueued::Full);
+            fake.release();
+            held.await.unwrap().unwrap();
+            graph.stats().await.unwrap();
+        });
+        assert_eq!(ledger.state().watermark, 1);
+        assert!(
+            !ledger.state().above.contains(&99),
+            "the dropped archive is pending"
+        );
     }
 
     #[tokio::test]

@@ -9433,6 +9433,66 @@ mod session_cleanup_e2e {
         assert_eq!(fake.extracted(), [1]);
     }
 
+    /// A state whose graph is the fake keeping a real ingest ledger, with
+    /// one owner archive past it.
+    async fn state_with_an_uncaught_archive(
+        dir: &std::path::Path,
+        auto_ingest: bool,
+    ) -> (Arc<AppState>, Arc<crate::graph_service::testing::FakeGraph>) {
+        let mut config = test_config();
+        config.graph.auto_ingest = auto_ingest;
+        let mut state = build_state_boxed_with_config(
+            dir.to_path_buf(),
+            Box::new(MockProvider::new(vec![])),
+            ToolRegistry::new(),
+            config,
+        )
+        .await;
+        let ledger = Arc::new(crate::graph_ingest::IngestLedger::open(dir));
+        let conversations = crate::session::conversations_dir(dir);
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::write(
+            conversations.join("conversation-001.md"),
+            "---\nlog: 1\ntrigger: session-reset\nchannel: tui\nsession_key: \"owner\"\n---\n\nhello\n",
+        )
+        .unwrap();
+        let (graph, fake) = crate::graph_service::testing::fake_graph_with_ledger(ledger);
+        Arc::get_mut(&mut state).unwrap().graph = Some(graph);
+        (state, fake)
+    }
+
+    #[tokio::test]
+    async fn the_boot_catch_up_runs_only_when_the_pulse_ingests_and_is_not_isolated() {
+        let ingested = |fake: &crate::graph_service::testing::FakeGraph| {
+            fake.calls()
+                .iter()
+                .filter(|c| c.starts_with("ingest"))
+                .count()
+        };
+
+        let off = tempfile::tempdir().unwrap();
+        let (state, fake) = state_with_an_uncaught_archive(off.path(), false).await;
+        if let Some(task) = crate::graph_ingest::catch_up_at_boot(&state) {
+            task.await.unwrap();
+        }
+        assert_eq!(ingested(&fake), 0, "auto_ingest off");
+
+        let isolated = tempfile::tempdir().unwrap();
+        let (state, fake) = state_with_an_uncaught_archive(isolated.path(), true).await;
+        crate::server::isolation::enter(isolated.path(), "test", None).unwrap();
+        if let Some(task) = crate::graph_ingest::catch_up_at_boot(&state) {
+            task.await.unwrap();
+        }
+        assert_eq!(ingested(&fake), 0, "isolated");
+
+        let on = tempfile::tempdir().unwrap();
+        let (state, fake) = state_with_an_uncaught_archive(on.path(), true).await;
+        if let Some(task) = crate::graph_ingest::catch_up_at_boot(&state) {
+            task.await.unwrap();
+        }
+        assert_eq!(ingested(&fake), 1);
+    }
+
     #[tokio::test]
     async fn an_isolated_cleanup_pass_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();

@@ -16,6 +16,7 @@ mod fs_safe;
 mod graph_context;
 mod graph_extract;
 mod graph_feedback;
+mod graph_ingest;
 mod graph_service;
 mod hardening;
 mod hidden_calls;
